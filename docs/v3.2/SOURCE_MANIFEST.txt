@@ -14,8 +14,8 @@ b33c1de658e6c6ea  bin/code-lane
 3ebc1d209eb423d7  bin/dispatch
 001f7591d41d50f0  bin/dispatch-plan
 b916fb586e507c8e  bin/fleet-metrics
-74eb2c8e3b8f8f51  bin/lab-ask
-0f8687a3da8a1ffc  bin/lab-fan
+8a8ecca1a803d6d4  bin/lab-ask
+35ba15bd5439915f  bin/lab-fan
 173abbcf4177b0db  bin/lab-route
 6bc4eada6033dd58  bin/par
 f4d423113bf9a348  bin/receipt
@@ -27,8 +27,9 @@ a138369b2bc00f89  bin/verify-wave
 5dd82ccf90026091  docs/rules/pipeline.md
 6353f998502d233f  docs/rules/routing-registry.toon
 176c872863ad151e  docs/rules/routing.md
-f6540befc805b6b1  docs/v3.2/QUALIFICATION.md
-039e5ca71527a788  docs/v3.2/qualification-report.json
+2ee291773880fdc4  docs/v3.2/QUALIFICATION.md
+41ce8945286abc00  docs/v3.2/patches/turn_state-codemirror-expand.diff
+c97b263edeacc5ee  docs/v3.2/qualification-report.json
 5bb78f589b91a4a9  hooks/l1-policy.py
 911ba7bba26548cd  hooks/policy.toon
 0e6472ade4495536  hooks/post-compact-handoff.sh
@@ -70,6 +71,7 @@ b000b328441d26a6  tests/v3.2/test-autonomy-eval.sh
 972d13f34213f58c  tests/v3.2/test-integrate-keys.sh
 5c93702e44287061  tests/v3.2/test-lab-fan-guards.sh
 f9fd4535072f6967  tests/v3.2/test-lab-fan-rerun.sh
+92a02b8c6a864ca8  tests/v3.2/test-lab-fan-term.sh
 f702078e39437816  tests/v3.2/test-par.sh
 769a3fca74cb71ca  tests/v3.2/test-receipt.sh
 84335f4e758ac9f2  tests/v3.2/test-secret-scan.sh

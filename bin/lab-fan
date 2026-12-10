@@ -24,6 +24,7 @@ import json
 import os
 import re
 import hashlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,16 @@ from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
 LAB_ASK = os.environ.get("LAB_FAN_ASK") or str(BIN / "lab-ask")
+CHILDREN = set()  # live lab-ask processes; terminated on SIGTERM/SIGINT so a stopped lab-fan leaves no orphans
+
+
+def _stop_children(signum, _frame):
+    for c in list(CHILDREN):
+        try:
+            c.terminate()
+        except OSError:
+            pass
+    os._exit(128 + signum)  # journals already written keep any in-flight job from being re-sent
 PROVIDER_GAP = {}
 
 
@@ -85,6 +96,7 @@ def parse_jobs(args):
 
 
 def main():
+    signal.signal(signal.SIGTERM, _stop_children); signal.signal(signal.SIGINT, _stop_children)
     ap = argparse.ArgumentParser(prog="lab-fan", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-o", "--out")
     ap.add_argument("--spread")
@@ -132,7 +144,12 @@ def main():
             with open(reply, "w") as so, open(errf, "w") as se:
                 # Stable per run dir + job + provider (not attempt): a re-run after a crash must not resend a prompt whose send may have happened.
                 jid = hashlib.sha256(("%s|%s|%s" % (out.resolve(), job["id"], prov)).encode()).hexdigest()[:32]
-                rc = subprocess.run(cmd, stdout=so, stderr=se, env=dict(os.environ, LAB_JOB_ID=jid)).returncode
+                child = subprocess.Popen(cmd, stdout=so, stderr=se, env=dict(os.environ, LAB_JOB_ID=jid))
+                CHILDREN.add(child)
+                try:
+                    rc = child.wait()
+                finally:
+                    CHILDREN.discard(child)
             return rc, start, reply
 
     def run(job):

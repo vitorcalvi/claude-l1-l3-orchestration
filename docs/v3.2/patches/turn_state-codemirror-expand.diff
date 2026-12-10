@@ -1,0 +1,22 @@
+--- a/turn_state.py
++++ b/turn_state.py
+@@ -69,6 +69,19 @@
+   result.state = reply.turn.getAttribute('data-talvt-turn-state') || (scopedState ? stateNode.getAttribute('data-talvt-turn-state') : null);
+   result.generating = Array.from(document.querySelectorAll('[data-testid="stop-button"], button[aria-label^="Stop generating" i], button[aria-label^="Parar de gerar" i]')).some(visible) || /stream|generat|progress|pending/i.test(result.state || '');
+   result.text = (body.innerText || '').trim();
++  // ChatGPT code blocks are CodeMirror editors that virtualize long documents: innerText only holds the rendered lines.
++  // Substitute the full document so a long code block is never silently truncated.
++  try {
++    for (const cmEl of Array.from(body.querySelectorAll('.cm-content'))) {
++      const view = cmEl.cmTile && cmEl.cmTile.view;
++      if (!view || !view.state || !view.state.doc) continue;
++      const full = view.state.doc.toString();
++      const shown = (cmEl.innerText || '').trim();
++      if (full.length <= shown.length) continue;
++      result.text = shown && result.text.includes(shown) ? result.text.replace(shown, full) : result.text + '\n' + full;
++      result.codeExpanded = (result.codeExpanded || 0) + 1;
++    }
++  } catch (_) {}
+   result.replyKey = reply.key;
+   const localMedia = Array.from(reply.turn.querySelectorAll('img, video, audio')).filter(el => {
+     const src = el.currentSrc || el.getAttribute('src') || '';

@@ -43,3 +43,6 @@ Public: close the PR / delete branch feature/might-v3.2-public (main untouched).
 - lab-fan kill -9 mid-run: 7 lab-ask orphans finished; rerun refused all 8 (rc 8); 8 journals for 8 jobs (no duplicates). Found and fixed: rerun truncated finished replies to 0 bytes.
 - Long-answer truncation probe: 8/8 complete; the earlier truncation remains unreproduced.
 - Stale-lock test and existing hook suites PASS.
+- Truncation root cause found and fixed: virtualized CodeMirror code blocks (see docs/v3.2/patches/turn_state-codemirror-expand.diff). Probe: 4/4 code replies were 573-945 B before (cut after f6), 5-8 KB with def f30 after.
+- lab-fan now terminates its children on SIGTERM/SIGINT; lab-ask refuses to send if orphaned.
+- Hook audit (chunked ChatGPT): findings recorded in qualification-report.json, hooks left unmodified for owner decision.

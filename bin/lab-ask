@@ -811,6 +811,9 @@ def execute_flow(args, p, prompt):
             if not (isinstance(same, dict) and same.get("ok") is True):
                 raise MCPError("ChatGPT composer did not contain exactly the requested prompt; not sent (%s)" % json.dumps(same, ensure_ascii=False)[:300])
         jpath = None
+        if os.environ.get("LAB_JOB_ID") and os.getppid() == 1:
+            sys.stderr.write("parent lab-fan is gone (orphaned) before send; not sending (exit 10)\n")
+            return 10  # no journal written: the job stays retryable
         if os.environ.get("LAB_JOB_ID"):
             try:
                 jpath = journal_begin(os.environ["LAB_JOB_ID"])
