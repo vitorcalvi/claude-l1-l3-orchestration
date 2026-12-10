@@ -2,7 +2,7 @@
 # ~/.claude/bin/verify-wave
 # Milestone 5: Mechanical Verification with Bounded Auto-Repair Loop
 #   verify-wave [--remote|--local] [--with-verifier <brief>]
-#   --remote   run tsc/lint/test on $SWARM_VERIFY_HOST (default fast-linux) in the matching repo path
+#   --remote   run tsc/lint/test on $SWARM_VERIFY_HOST (required; no default host) in the matching repo path
 #              (default when SWARM_VERIFY_REMOTE=1; $SWARM_VERIFY_REMOTE_PATH overrides the path)
 #   --with-verifier <brief>  run `dispatch claude --report <brief>` in parallel; both must pass
 # A missing or failing semantic reviewer (dispatch) is FAIL, with or without --with-verifier.
@@ -58,7 +58,8 @@ if git -C "$REPO" rev-parse --verify -q "$BASE" >/dev/null 2>&1; then
   fi
 fi
 
-REMOTE_HOST="${SWARM_VERIFY_HOST:-fast-linux}"
+REMOTE_HOST="${SWARM_VERIFY_HOST:-}"  # no default host: the old fast-linux alias does not exist
+if [ "$REMOTE" = "1" ] && [ -z "$REMOTE_HOST" ]; then echo "verify-wave: --remote needs SWARM_VERIFY_HOST (no default host exists)" >&2; exit 2; fi
 if [ -n "${SWARM_VERIFY_REMOTE_PATH:-}" ]; then
   REMOTE_CD="$SWARM_VERIFY_REMOTE_PATH"
 elif [ "${REPO#"$HOME"/}" != "$REPO" ]; then

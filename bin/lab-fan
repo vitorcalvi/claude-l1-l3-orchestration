@@ -56,6 +56,7 @@ def parse_jobs(args):
     jobs = []
     providers = [p.strip() for p in (args.spread or args.each or "").split(",") if p.strip()]
     if (args.spread or args.each) and not providers: raise SystemExit("lab-fan: empty provider list")
+    if args.each and len(set(providers)) != len(providers): raise SystemExit("lab-fan: duplicate provider in --each would submit the same prompt twice")
     load = {x: 0 for x in providers}
     if providers:
         for i, brief in enumerate(args.jobs):

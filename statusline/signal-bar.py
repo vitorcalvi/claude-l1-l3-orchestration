@@ -40,7 +40,7 @@ DEFAULTS = {
     "market_stale_s": 600,
     "max_chars": 120,
     "http_timeout_s": 4,
-    "llm": {"enable": True, "base_url": "http://zeroclaw-host:4000/v1",
+    "llm": {"enable": True, "base_url": "http://worker-host:4000/v1",
             "model": "fast", "timeout_s": 8, "max_calls": 5,
             "key_file": "~/.claude/signal-bar.key"},
 }

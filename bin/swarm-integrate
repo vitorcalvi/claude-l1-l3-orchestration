@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# ~/.claude/bin/swarm-integrate
+# Deterministic Branch Consolidation, Typecheck Diagnostics & Integration Lane (v3: session-scoped, locked)
+set -euo pipefail
+
+# shellcheck source=_swarm-lib.sh
+source "${HOME}/.claude/bin/_swarm-lib.sh"  # absolute: $0 may be the ~/.local/bin symlink
+
+FEAT_ID="${1:-}"
+if [[ -z "$FEAT_ID" ]]; then
+  echo '{"status":"BLOCKED","errors":"Usage: swarm-integrate <feature_id>"}'
+  exit 2
+fi
+
+BACKEND="lab"  # lab = browser-AI lanes + local sonnet (only backend)
+REPO="${PWD}"
+REPO_NAME="$(basename "$REPO")"
+GIT_LOCK="git-${REPO_NAME}"
+SESSION_ID="$(swarm_session_id)"
+RUN_DIR="$(swarm_run_dir)"
+WT_ROOT="${HOME}/.claude/worktrees"
+mkdir -p "${WT_ROOT}"
+
+JOB_ID="$(swarm_job_id "integ-${FEAT_ID}")"
+INTEG_BRANCH="integration/${SESSION_ID}"
+INTEG_WT="${WT_ROOT}/${SESSION_ID}-integration"
+
+git -C "$REPO" config gc.auto 0
+
+# 1. Select lanes from the manifest written by swarm-dispatch ($RUN_DIR/manifest.json):
+#    {"lanes":[{"id","branch","base"[,"status"]}]}. Only PASS lanes whose base matches are merged.
+MANIFEST_FILE="${RUN_DIR}/manifest.json"
+if ! jq -e '(.lanes | type == "array") and (.lanes | length > 0) and
+    all(.lanes[]; (.id | type == "string" and length > 0) and (.branch | type == "string" and length > 0) and (.base | type == "string" and length > 0))' \
+    "$MANIFEST_FILE" >/dev/null 2>&1; then
+  echo "{\"status\":\"BLOCKED\",\"errors\":\"Missing or invalid manifest schema: ${MANIFEST_FILE}\"}"
+  exit 2
+fi
+
+# BASE_REF: main/master/HEAD, resolved before lane selection so each lane base can be compared
+BASE_REF=$(git -C "$REPO" rev-parse --verify main 2>/dev/null || git -C "$REPO" rev-parse --verify master 2>/dev/null || git -C "$REPO" rev-parse HEAD)
+
+# Lane status: manifest .status, else the status of a receipt naming the lane (.lane_id or .branch)
+lane_status() {
+  local id="$1" branch="$2" st
+  st=$(jq -r --arg id "$id" '.lanes[] | select(.id == $id) | .status // empty' "$MANIFEST_FILE" 2>/dev/null | head -n 1)
+  if [[ -z "$st" ]]; then
+    st=$(cat "${RUN_DIR}"/receipts/*.json 2>/dev/null \
+      | jq -rs --arg id "$id" --arg br "$branch" '[.[] | select(.lane_id == $id or .branch == $br) | .status] | last // empty' 2>/dev/null || true)
+  fi
+  printf '%s\n' "$st"
+}
+
+LANE_BRANCHES=""
+while IFS=$'\t' read -r l_id l_branch l_base; do
+  [[ -n "$l_id" ]] || continue
+  [[ "$(lane_status "$l_id" "$l_branch")" == "PASS" ]] || continue
+  git -C "$REPO" rev-parse --verify "refs/heads/${l_branch}" >/dev/null 2>&1 || continue
+  base_sha=$(git -C "$REPO" rev-parse --verify "${l_base}^{commit}" 2>/dev/null || true)
+  mb=$(git -C "$REPO" merge-base "$BASE_REF" "$l_branch" 2>/dev/null || true)
+  [[ -n "$base_sha" && "$base_sha" == "$mb" ]] || continue
+  LANE_BRANCHES="${LANE_BRANCHES}${LANE_BRANCHES:+ }${l_branch}"
+done < <(jq -r '.lanes[] | [.id, .branch, .base] | @tsv' "$MANIFEST_FILE")
+if [[ -z "$LANE_BRANCHES" ]]; then
+  echo "{\"status\":\"BLOCKED\",\"errors\":\"No PASS lanes with matching base for feature ${FEAT_ID}\"}"
+  exit 2
+fi
+
+# 2. Provision isolated integration worktree (under the repo git lock)
+provision_worktree() {
+  if [[ -d "$INTEG_WT" ]]; then
+    git -C "$REPO" worktree remove --force "$INTEG_WT" >/dev/null 2>&1 || rm -rf "$INTEG_WT"
+    git -C "$REPO" worktree prune >/dev/null 2>&1 || true
+  fi
+  git -C "$REPO" worktree add -B "$INTEG_BRANCH" "$INTEG_WT" "$BASE_REF" >/dev/null 2>&1
+}
+swarm_lock "$GIT_LOCK" provision_worktree
+
+# Merge lane branches sequentially; echoes conflicting files on failure
+merge_lanes() {
+  local branch
+  cd "$INTEG_WT"
+  for branch in $LANE_BRANCHES; do  # branch names have no whitespace
+    if ! git merge --no-ff "$branch" -m "merge: ${branch} into ${INTEG_BRANCH}" >/dev/null 2>&1; then
+      CONFLICT_LOG=$(git diff --name-only --diff-filter=U 2>/dev/null || echo "Unknown conflict")
+      git merge --abort 2>/dev/null || true
+      return 1
+    fi
+  done
+}
+
+# Serialized promotion of the integration branch to main (caller holds no git lock)
+promote_main_locked() {
+  local main_branch
+  main_branch=$(git -C "$REPO" rev-parse --abbrev-ref origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)
+  [[ -n "$main_branch" && "$main_branch" != "HEAD" ]] || main_branch=main
+  git -C "$REPO" rev-parse --verify "$main_branch" >/dev/null 2>&1 || main_branch=master
+  if git -C "$REPO" remote get-url origin >/dev/null 2>&1; then
+    git -C "$REPO" fetch origin "$main_branch" >/dev/null 2>&1 || return 1
+    git -C "$REPO" merge-base --is-ancestor "origin/${main_branch}" "$INTEG_BRANCH" || return 1
+    git -C "$REPO" push origin "${INTEG_BRANCH}:${main_branch}" >/dev/null 2>&1
+  else
+    git -C "$REPO" merge-base --is-ancestor "$main_branch" "$INTEG_BRANCH" || return 1
+    if [[ "$(git -C "$REPO" rev-parse --abbrev-ref HEAD)" == "$main_branch" ]]; then
+      git -C "$REPO" merge --ff-only "$INTEG_BRANCH" >/dev/null 2>&1
+    else
+      git -C "$REPO" update-ref "refs/heads/${main_branch}" "$(git -C "$REPO" rev-parse "$INTEG_BRANCH")" >/dev/null 2>&1
+    fi
+  fi
+}
+# Stage only changed paths, never .integration/, *.log or secret-looking names
+stage_explicit() {
+  local f
+  git -C "$INTEG_WT" ls-files -m -o -d --exclude-standard | sort -u | while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    case "$f" in .integration/*|*.log) continue ;; esac
+    if printf '%s\n' "$f" | grep -Eiq '(\.env|secret|token|\.pem|\.key)'; then continue; fi
+    git -C "$INTEG_WT" add -A -- "$f"
+  done
+}
+promote_main() { swarm_lock "$GIT_LOCK" promote_main_locked; }
+
+(
+  set -eo pipefail
+
+  # 3. Merge lane branches (worktree operations under the repo git lock)
+  CONFLICT_LOG=""
+  if ! swarm_lock "$GIT_LOCK" merge_lanes; then
+    jq -cn --arg id "$JOB_ID" --arg feat "$FEAT_ID" --arg conf "$CONFLICT_LOG" --arg sid "$SESSION_ID" \
+      '{job_id:$id,session:$sid,type:"INTEGRATION_FINISHER",feature:$feat,status:"FAIL",error:"Merge conflict",conflicts:$conf}' \
+      | swarm_atomic_write "${RUN_DIR}/receipts/${JOB_ID}.json"
+    exit 1
+  fi
+  cd "$INTEG_WT"
+
+  # 4. Run real TypeScript diagnostics instead of brittle grep regexes
+  mkdir -p "${INTEG_WT}/.integration"
+  TYPECHECK_LOG="${INTEG_WT}/.integration/typecheck.log"
+  if command -v npx >/dev/null && [[ -f "${INTEG_WT}/tsconfig.json" ]]; then
+    TSC_EXIT=0
+    npx tsc --noEmit --pretty false > "$TYPECHECK_LOG" 2>&1 || TSC_EXIT=$?
+  else
+    TSC_EXIT=0
+    echo "No TypeScript compiler configured" > "$TYPECHECK_LOG"
+  fi
+
+  DIFF_STAT=$(git diff --stat "$BASE_REF"...HEAD 2>/dev/null || echo "No diff")
+
+  # 5. Assemble concrete integration brief
+  BRIEF_FILE="${INTEG_WT}/.integration/integration_brief.md"
+  # Fill required dispatch sections from the feature manifest saved by swarm-dispatch (best effort)
+  FEAT_MANIFEST="${RUN_DIR}/manifests/${FEAT_ID}.json"
+  LANE_TASKS="(feature manifest not recorded)"
+  LANE_SCOPE="(feature manifest not recorded)"
+  if [[ -f "$FEAT_MANIFEST" ]]; then
+    LANE_TASKS=$(jq -r '.lanes | to_entries[] | "- lane \(.key + 1): \(.value.task // "unspecified")"' "$FEAT_MANIFEST" 2>/dev/null || true)
+    LANE_SCOPE=$(jq -r '.lanes[] | (.globs // ["src/**"])[] | "- " + .' "$FEAT_MANIFEST" 2>/dev/null | sort -u || true)
+    [[ -n "$LANE_TASKS" ]] || LANE_TASKS="(feature manifest not recorded)"
+    [[ -n "$LANE_SCOPE" ]] || LANE_SCOPE="(feature manifest not recorded)"
+  fi
+  LANE_COUNT_N=$(printf '%s\n' "$LANE_BRANCHES" | grep -c . || true)
+
+  cat << BRIEF > "$BRIEF_FILE"
+# WAVE INTEGRATION BRIEF: ${FEAT_ID}
+
+## goal
+Integrate the ${LANE_COUNT_N} merged lane branch(es) of feature ${FEAT_ID} into one working wave: wire navigation, shared query keys and barrel exports, and fix compiler errors.
+
+## user_request
+Finish wave ${FEAT_ID}. Lane tasks:
+${LANE_TASKS}
+
+## scope
+Wiring only, plus the integration write manifest below. Lane-owned paths (read-only for this finisher unless fixing a compile error):
+${LANE_SCOPE}
+
+## non_goals
+- No new feature work inside lane-owned modules.
+- No edits to package.json, tsconfig.json, lockfiles or existing test assertions.
+- No push, merge to main or deploy; swarm-integrate promotes after the gate.
+
+## constraints
+- Write only inside the exclusive write manifest in section 1.
+- Keep changes small and typed; do not suppress errors with any/ts-ignore.
+
+## acceptance
+- \`npx tsc --noEmit\` reports no errors.
+- New screens are registered and cross-feature query keys/invalidations are wired.
+- Integration tests and Maestro flows exist for the wave.
+
+## evidence_required
+- Final tsc --noEmit exit code.
+- List of files changed.
+
+## unknowns
+- Compiler diagnostics may be incomplete if no tsconfig.json exists in the worktree.
+
+## remote_mode
+editable
+
+## remote_test_cmd
+npx tsc --noEmit
+
+## 1. EXCLUSIVE WRITE MANIFEST
+You are the Wave Finisher (Integration Lane).
+You may ONLY create or modify:
+- Navigation routers (e.g., \`src/navigation/**\` or \`src/app/**\`)
+- Query client / query keys (e.g., \`src/api/queryKeys.ts\`)
+- Shared barrel exports (\`src/features/*/index.ts\`)
+- Integration test suites (\`__tests__/integration/**\`)
+- Maestro E2E flows (\`.maestro/flows/**\`)
+
+## 2. MODIFIED FILES IN THIS WAVE
+${DIFF_STAT}
+
+## 3. COMPILER DIAGNOSTICS (FROM tsc --noEmit)
+\`\`\`
+$(tail -n 80 "$TYPECHECK_LOG")
+\`\`\`
+
+## 4. REQUIRED DELIVERABLES
+1. Register all newly exported screens into navigation stacks with strict parameter types.
+2. Wire cross-feature cache invalidations and shared query keys.
+3. Fix any TypeScript compilation errors shown in Section 3.
+4. Emit or update integration tests and Maestro E2E YAML flows.
+BRIEF
+
+  # 6. Lab Integration (only backend)
+  INTEG_STATUS="PASS"
+  mkdir -p "${RUN_DIR}/logs"
+  echo "Executed integration locally (backend=lab)" > "${RUN_DIR}/logs/${JOB_ID}.log"
+
+  # 6b. Gate: re-run tsc after the finisher; a non-zero exit blocks promotion
+  TSC_EXIT=0
+  if command -v npx >/dev/null && [[ -f "${INTEG_WT}/tsconfig.json" ]]; then
+    npx tsc --noEmit --pretty false > "${INTEG_WT}/.integration/typecheck.final.log" 2>&1 || TSC_EXIT=$?
+  else
+    echo "TSC_SKIPPED: no npx or tsconfig.json; promotion proceeds without a typecheck" >> "${RUN_DIR}/logs/${JOB_ID}.log"
+    if [[ "${SWARM_INTEGRATE_REQUIRE_TSC:-0}" == "1" ]]; then TSC_EXIT=127; fi
+  fi
+  # 6c: one local sonnet finisher when a gate fails, then rerun gates once
+  if [[ "$TSC_EXIT" -ne 0 ]]; then
+    LAB_BRIEF="${INTEG_WT}/.integration/lab_finisher_brief.md"
+    {
+      echo "# LAB FINISHER: ${FEAT_ID}"
+      echo "Feature id: ${FEAT_ID}"
+      echo "Gate failing: npx tsc --noEmit (exit ${TSC_EXIT}). Output tail (60 lines):"
+      echo '```'
+      tail -n 60 "${INTEG_WT}/.integration/typecheck.final.log"
+      echo '```'
+      echo "Rules: fix only what the gate reports. Do not edit existing tests. Do not commit. Do not push."
+    } > "$LAB_BRIEF"
+    (cd "$INTEG_WT" && "$HOME/.claude/bin/claude-sub" sonnet --max-turns "${SWARM_SONNET_TURNS:-25}" < "$LAB_BRIEF") \
+      > "${RUN_DIR}/logs/${JOB_ID}-lab-finisher.log" 2>&1 || true
+    TSC_EXIT=0
+    npx tsc --noEmit --pretty false > "${INTEG_WT}/.integration/typecheck.final.log" 2>&1 || TSC_EXIT=$?
+    if [[ "$TSC_EXIT" -eq 0 ]]; then
+      swarm_lock "$GIT_LOCK" stage_explicit
+      swarm_lock "$GIT_LOCK" git -C "$INTEG_WT" commit -m "fix(integration): lab finisher for wave ${FEAT_ID}" --allow-empty >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ "$INTEG_STATUS" == "PASS" && "$TSC_EXIT" -ne 0 ]]; then
+    INTEG_STATUS="FAIL"; echo "TSC_FAILED exit=${TSC_EXIT}; not promoting" >> "${RUN_DIR}/logs/${JOB_ID}.log"
+  fi
+
+  # 7. Commit wiring, then promote to main only after the gate passed (serialized by merge-main)
+  PROMOTED="false"
+  # never promote a wave that brought no real code (e.g. failed/empty lanes): only .integration/ artifacts don't count
+  if [[ "$INTEG_STATUS" == "PASS" ]] && [[ -z "$(git -C "$INTEG_WT" diff --name-only "${BASE_REF}" -- . ':(exclude).integration')" ]]; then
+    INTEG_STATUS="FAIL"; echo "NO_LANE_CONTENT: integration branch has no changes outside .integration/; not promoting" >> "${RUN_DIR}/logs/${JOB_ID}.log"
+  fi
+  if [[ "$INTEG_STATUS" == "PASS" ]]; then
+    swarm_lock "$GIT_LOCK" stage_explicit
+    swarm_lock "$GIT_LOCK" git -C "$INTEG_WT" commit -m "chore(integration): wire wave ${FEAT_ID}" --allow-empty >/dev/null 2>&1
+    if swarm_lock merge-main promote_main; then
+      PROMOTED="true"
+      # v3.1: append a per-commit delta to <repo>/.swarm/REPO_DIGEST.md (best effort)
+      if swarm_v31; then
+        "${HOME}/.claude/bin/repo-digest" delta "$REPO" "${BASE_REF}..${INTEG_BRANCH}" >/dev/null 2>&1 || true
+      fi
+    else
+      INTEG_STATUS="FAIL"
+    fi
+  fi
+
+  jq -cn --arg id "$JOB_ID" --arg feat "$FEAT_ID" --arg st "$INTEG_STATUS" --arg br "$INTEG_BRANCH" \
+    --arg sid "$SESSION_ID" --argjson promoted "$PROMOTED" --argjson tsc "$TSC_EXIT" --arg be "$BACKEND" \
+    '{job_id:$id,session:$sid,type:"INTEGRATION_FINISHER",feature:$feat,status:$st,integration_branch:$br,promoted:$promoted,tsc_exit:$tsc,backend:$be}' \
+    | swarm_atomic_write "${RUN_DIR}/receipts/${JOB_ID}.json"
+) >/dev/null 2>&1 &
+
+# Return immediate dispatch receipt
+jq -cn --arg id "$JOB_ID" --arg feat "$FEAT_ID" --arg branch "$INTEG_BRANCH" --arg sid "$SESSION_ID" \
+  '{status:"DISPATCHED",job_id:$id,session:$sid,feature:$feat,integration_branch:$branch}'

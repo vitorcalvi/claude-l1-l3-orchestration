@@ -2482,7 +2482,7 @@ for row in current:
         template = row
         break
 if template is None:
-    template = {"baseUrl": "http://zeroclaw-host:4000/v1",
+    template = {"baseUrl": "http://worker-host:4000/v1",
                 "envKey": "OPENAI_API_KEY", "wireApi": "chat-completions"}
 rebuilt = []
 for alias in [line for line in aliases.splitlines() if line]:
@@ -3140,7 +3140,7 @@ print(" ".join(paths))' 2>/dev/null || true)"
   # never interpreted remotely, and every job id comes from the JSON `job_id`
   # field rather than from free text in the submit stream.
   V2_SSH_BIN="${DISPATCH_V2_SSH:-ssh}"
-  V2_HOST="${DISPATCH_V2_SSH_HOST:-${DISPATCH_REVIEWER_SSH_HOST:-worker@zeroclaw-host}}"
+  V2_HOST="${DISPATCH_V2_SSH_HOST:-${DISPATCH_REVIEWER_SSH_HOST:-worker@worker-host}}"
   V2_BIN="${DISPATCH_V2_BIN:-/home/worker/.local/bin/dispatch-v2}"
   V2_BRIEF_DIR="${DISPATCH_V2_BRIEF_DIR:-/home/worker/agent-work/briefs}"
 
@@ -4238,7 +4238,7 @@ run_qwen_worker() {
   #      Flash -> Nemotron; MiniMax retired 2026-11-02). LiteLLM is the source of
   #      truth and is the only provider path, so effort high and `complex: true`
   #      deliberately no longer select a different model.
-  QWEN_LITELLM_BASE_URL="${DISPATCH_QWEN_BASE_URL:-http://zeroclaw-host:4000/v1}"
+  QWEN_LITELLM_BASE_URL="${DISPATCH_QWEN_BASE_URL:-http://worker-host:4000/v1}"
   QWEN_LITELLM_KEY="${DISPATCH_QWEN_KEY:-$(security find-generic-password -a worker -s litellm-consumer -w 2>/dev/null || true)}"
   if [ -z "$QWEN_LITELLM_KEY" ]; then
     err "dispatch qwen requires the litellm-consumer keychain entry (security add-generic-password -a worker -s litellm-consumer -w '<key>')"

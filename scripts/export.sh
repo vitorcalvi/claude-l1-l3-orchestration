@@ -23,8 +23,8 @@ find "$OUT" -type f ! -path '*/.git/*' ! -path '*/scripts/*' ! -name README.md !
   xargs -0 perl -pi -e "
     s#/Users/\Q$PRIV_HOME_USER\E#\\\$HOME#g;
     s#/home/\Q$PRIV_USER\E#/home/worker#g;
-    s#\Q$PRIV_USER\E@\Q$PRIV_HOST\E#worker\@zeroclaw-host#g;
-    s#\Q$PRIV_HOST\E#zeroclaw-host#g;
+    s#\Q$PRIV_USER\E@\Q$PRIV_HOST\E#worker\@worker-host#g;
+    s#\Q$PRIV_HOST\E#worker-host#g;
     s#\b\Q$PRIV_HOME_USER\E\b#you#g;
     s#v\\x63alvi#you#g;
     s#\b\Q$PRIV_USER\E\b#worker#g;

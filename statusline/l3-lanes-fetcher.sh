@@ -3,7 +3,7 @@
 #
 # Runs `remote-worker slots` (ssh) and normalizes both backends to
 #   {fetched_at, backend, capacity, busy, queued, by_lane: {lane: n}, lanes: {lane: {active, cap}}}
-# - ZeroClaw backend: uses active_by_lane / queued / per-worker lane.
+# - remote worker backend: uses active_by_lane / queued / per-worker lane.
 # - Old RQ pool: no lane info, so each busy rq-worker counts as lane "rq".
 # Writes the cache atomically; on any failure the previous cache is kept.
 # Invoked in the background by statusline.sh when the cache is stale.
@@ -32,7 +32,7 @@ jq -c --argjson now "$(date +%s)" '
   | ([$w[] | select(.state == "busy")]) as $busy
   | {
       fetched_at: $now,
-      backend: (if (.active_by_lane != null) or ([$w[].name] | any(startswith("zeroclaw"))) then "zeroclaw" else "rq" end),
+      backend: (if (.active_by_lane != null) then "remote" else "rq" end),
       capacity: (.capacity // .max_parallel // 5),
       busy: (.busy // ($busy | length)),
       queued: (.queued // ([(.queue_depths // .queues // {}) | to_entries[] | select(.key | startswith("claude")) | .value] | add) // 0),

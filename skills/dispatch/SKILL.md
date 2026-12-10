@@ -6,7 +6,7 @@ description: "Use when sending work to remote Sonnet workers: delta format, capa
 # Dispatch
 
 ## Active route
-**Lane choice follows docs/rules/routing-registry.toon** (`swarm-dispatch` defaults to `SWARM_LANE_BACKEND=lab`, owner 2026-11-19). Each lane (several lanes per provider at once: chatgpt 8, others 2, each in its own fresh tab via lab-ask slots, optional manifest `capability` defaulting to `code_multistep`) is routed by `lab-route CAPABILITY [--code]` against `~/.claude/tools/lab-fanout/providers.toon` to one of 3 logged-in Chrome AI chat tabs (`chatgpt`, `qwen`, `grok`) and sent via `lab-ask` over BrowserMCP—with project code restricted to `chatgpt`, and non-code tasks (research, citations, PT-BR copy, media) eligible for `qwen` and `grok` (both disabled by default; ChatGPT otherwise). Rollback: `SWARM_LANE_BACKEND=zeroclaw` restores the remote `zeroclaw-host` Sonnet worker path.
+**Lane choice follows docs/rules/routing-registry.toon** (`swarm-dispatch` defaults to `SWARM_LANE_BACKEND=lab`, owner 2026-11-19). Each lane (several lanes per provider at once: chatgpt 8, others 2, each in its own fresh tab via lab-ask slots, optional manifest `capability` defaulting to `code_multistep`) is routed by `lab-route CAPABILITY [--code]` against `~/.claude/tools/lab-fanout/providers.toon` to one of 3 logged-in Chrome AI chat tabs (`chatgpt`, `qwen`, `grok`) and sent via `lab-ask` over BrowserMCP—with project code restricted to `chatgpt`, and non-code tasks (research, citations, PT-BR copy, media) eligible for `qwen` and `grok` (both disabled by default; ChatGPT otherwise). Rollback:.
 
 Wave flow (Sonnet 5.5 medium is the L1 coordinator, Opus 5.5 for escalation; it plans, verifies and merges, and never writes project code): 1 Claude plans the split (read-only TOON, ≤16 lanes with optional `capability`, default `code_multistep`; `chatgpt-ask` for large waves) → 2 `swarm-dispatch` routes each lane via `lab-route` and sends it via `lab-ask` over BrowserMCP → 3 `chatgpt-patch-edits` applies SEARCH/REPLACE blocks, then a local `claude-sub sonnet` fixes misses and runs tests in the lane worktree → 4 `swarm-integrate` and `verify-wave` gate → 5 read-only verifier and Claude merge.
 
@@ -17,7 +17,6 @@ Before each wave:
 4. Use one worker for atomic work; never create work merely to fill slots.
 
 ## Command
-The remote `dispatch claude` path below is legacy and used only with `SWARM_LANE_BACKEND=zeroclaw`.
 
 Use:
 `dispatch claude <delta.md> [--repo PATH]`
