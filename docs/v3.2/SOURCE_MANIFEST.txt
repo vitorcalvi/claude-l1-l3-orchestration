@@ -21,14 +21,14 @@ b916fb586e507c8e  bin/fleet-metrics
 f4d423113bf9a348  bin/receipt
 9f50912f93d9c9b9  bin/remote-worker
 1b694392b2c6a5b4  bin/swarm-bench
-51f9cdca4a62aeae  bin/swarm-integrate
+46151e8ee539bc95  bin/swarm-integrate
 3b797cfc71322912  bin/token-report
 a138369b2bc00f89  bin/verify-wave
 5dd82ccf90026091  docs/rules/pipeline.md
 6353f998502d233f  docs/rules/routing-registry.toon
 176c872863ad151e  docs/rules/routing.md
-2e708266ef997d44  docs/v3.2/QUALIFICATION.md
-4a828bf9ccd995a7  docs/v3.2/qualification-report.json
+d629172895456997  docs/v3.2/QUALIFICATION.md
+0553c67cb268deb8  docs/v3.2/qualification-report.json
 5bb78f589b91a4a9  hooks/l1-policy.py
 911ba7bba26548cd  hooks/policy.toon
 0e6472ade4495536  hooks/post-compact-handoff.sh
@@ -67,6 +67,7 @@ db1b410686895b84  tests/v3.2/run-offline.sh
 b000b328441d26a6  tests/v3.2/test-autonomy-eval.sh
 4764ecc85b313660  tests/v3.2/test-deadline-tree.sh
 3675b0f8cbd48e7d  tests/v3.2/test-deadlines.sh
+972d13f34213f58c  tests/v3.2/test-integrate-keys.sh
 5c93702e44287061  tests/v3.2/test-lab-fan-guards.sh
 f702078e39437816  tests/v3.2/test-par.sh
 769a3fca74cb71ca  tests/v3.2/test-receipt.sh

@@ -13,17 +13,18 @@ if [[ -z "$FEAT_ID" ]]; then
 fi
 
 BACKEND="lab"  # lab = browser-AI lanes + local sonnet (only backend)
-REPO="${PWD}"
+REPO="$(git -C "${PWD}" rev-parse --show-toplevel 2>/dev/null)" || { echo "swarm-integrate: not inside a git repository" >&2; exit 2; }
 REPO_NAME="$(basename "$REPO")"
-GIT_LOCK="git-${REPO_NAME}"
+REPO_KEY="$(printf '%s' "$REPO" | cksum | cut -d' ' -f1)"   # canonical-path key: same basename in two repos must not share locks/worktrees
+GIT_LOCK="git-${REPO_NAME}-${REPO_KEY}"
 SESSION_ID="$(swarm_session_id)"
 RUN_DIR="$(swarm_run_dir)"
 WT_ROOT="${HOME}/.claude/worktrees"
 mkdir -p "${WT_ROOT}"
 
 JOB_ID="$(swarm_job_id "integ-${FEAT_ID}")"
-INTEG_BRANCH="integration/${SESSION_ID}"
-INTEG_WT="${WT_ROOT}/${SESSION_ID}-integration"
+INTEG_BRANCH="integration/${SESSION_ID}-${REPO_KEY}"
+INTEG_WT="${WT_ROOT}/${SESSION_ID}-${REPO_KEY}-integration"
 
 git -C "$REPO" config gc.auto 0
 

@@ -34,3 +34,7 @@ Public: close the PR / delete branch feature/might-v3.2-public (main untouched).
 ## Next (advisor-recommended)
 - Browser send-intent journal (created, composer_verified, send_intent, sent_observed, reply_complete, reconciled); never resend after send_intent; reconcile by counting user turns carrying the job marker (==1).
 - Live gate: max 4 tabs, 20 jobs, 30 min, stop on provider limit.
+
+## Live evidence (2026-12-10, ChatGPT over BrowserMCP, 1 tab, 2 jobs)
+- Normal send: rc=0, journal reply_complete. Re-run same job id: exit 8, nothing sent. kill -9 after send: journal sent_observed; re-run: exit 8.
+- NOT verified: user-turn count in the chat transcript; concurrency, soak, crash of lab-fan itself.
