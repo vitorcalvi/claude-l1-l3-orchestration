@@ -39,3 +39,7 @@ Public: close the PR / delete branch feature/might-v3.2-public (main untouched).
 - Normal send: rc=0, journal reply_complete. Re-run same job id: exit 8, nothing sent. kill -9 after send: journal sent_observed; re-run: exit 8.
 - NOT verified: user-turn count in the chat transcript; concurrency, soak, crash of lab-fan itself.
 - Concurrency (ChatGPT, trivial prompts, 1 run per level): N=1/2/4/8 -> 11/13/14/21 s wall, 15/15 OK and all replies correct, 15 journals for 15 jobs (zero duplicate sends). Small sample; not p95/p99.
+- Queue 16 over 8 slots: 16/16 OK, 51 s. Compact soak 4 tabs x 32 jobs: 32/32 OK, 101 s. Latency over 56 jobs: p50 13.7 s, p95 26.4 s, p99 31.8 s (trivial prompts, single run).
+- lab-fan kill -9 mid-run: 7 lab-ask orphans finished; rerun refused all 8 (rc 8); 8 journals for 8 jobs (no duplicates). Found and fixed: rerun truncated finished replies to 0 bytes.
+- Long-answer truncation probe: 8/8 complete; the earlier truncation remains unreproduced.
+- Stale-lock test and existing hook suites PASS.
