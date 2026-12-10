@@ -37,7 +37,7 @@ ad39b598c2626f57  run/owner-apply/policy-replay-2026-11-16/report.toon
 367a2622110976da  run/owner-apply/trim-skills-2026-11-16.sh
 320a84c7642baac9  scripts/export.sh
 f92444e09bd23a76  scripts/scan.sh
-83f3913163572550  scripts/secret-scan.sh
+dc7a52355499e17b  scripts/secret-scan.sh
 71290725e2144d1a  settings.example.json
 81f731157973bd7a  skills/dispatch/SKILL.md
 df12584ca75dcf60  skills/goldfish/SKILL.md
@@ -61,9 +61,10 @@ af14c66f5fc7964d  tests/policy-replay/test_replay.sh
 fa1f269873fa7389  tests/v3.1/test-routing-drift.sh
 bf87670b4262a2d4  tests/v3.1/test-swarm-bench.sh
 22816b3107c1fa7f  tests/v3.1/test-token-report.sh
-637aafb77ef45b59  tests/v3.1/test-trim-skills.sh
+423e5175acf1f6d9  tests/v3.1/test-trim-skills.sh
 db1b410686895b84  tests/v3.2/run-offline.sh
+4764ecc85b313660  tests/v3.2/test-deadline-tree.sh
 3675b0f8cbd48e7d  tests/v3.2/test-deadlines.sh
-75b086ff9e762735  tests/v3.2/test-receipt.sh
-7a3f34d92927ed05  tests/v3.2/test-secret-scan.sh
+769a3fca74cb71ca  tests/v3.2/test-receipt.sh
+84335f4e758ac9f2  tests/v3.2/test-secret-scan.sh
 89d8e032f0444138  tools/lab-fanout/providers.toon

@@ -97,7 +97,7 @@ if ! git diff --cached --exit-code >/dev/null 2>&1; then
                 # Check each pattern against the added content
                 while IFS=: read -r pname pregex; do
                     [ -z "$pname" ] && continue
-                    if echo "$content" | grep -qE -e "$pregex"; then
+                    if grep -qE -e "$pregex" <<<"$content"; then
                         # For staged diff, we don't have a reliable file:line, so report as staged
                         echo "staged:0:${pname}"
                         FOUND=1

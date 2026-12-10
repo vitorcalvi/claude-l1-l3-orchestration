@@ -74,7 +74,7 @@ test_private_key() {
   # Run secret-scan from within the temp repo
   # Use || true to allow non-zero exit from secret-scan (expected when secrets found)
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "private_key"; then
+  if grep -q "private_key" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -98,7 +98,7 @@ test_aws_key() {
   git commit -q -m "add aws"
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "aws_access_key"; then
+  if grep -q "aws_access_key" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -122,7 +122,7 @@ test_github_pat() {
   git commit -q -m "add github pat"
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "github_pat"; then
+  if grep -q "github_pat" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -146,7 +146,7 @@ test_github_oauth() {
   git commit -q -m "add github oauth"
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "github_oauth"; then
+  if grep -q "github_oauth" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -170,7 +170,7 @@ test_slack_token() {
   git commit -q -m "add slack"
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "slack_token"; then
+  if grep -q "slack_token" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -194,7 +194,7 @@ test_openai_key() {
   git commit -q -m "add openai"
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "openai_key"; then
+  if grep -q "openai_key" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -218,7 +218,7 @@ test_password_assignment() {
   git commit -q -m "add password"
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "password_assignment"; then
+  if grep -q "password_assignment" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -242,7 +242,7 @@ test_email() {
   git commit -q -m "add email"
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "email"; then
+  if grep -q "email" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -266,7 +266,7 @@ test_macos_path() {
   git commit -q -m "add path"
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "macos_user_path"; then
+  if grep -q "macos_user_path" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -290,7 +290,7 @@ test_private_ip() {
   git commit -q -m "add ip"
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "private_ip"; then
+  if grep -q "private_ip" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -318,7 +318,7 @@ test_staged_diff() {
   git add staged_secret.txt
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "aws_access_key"; then
+  if grep -q "aws_access_key" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -343,12 +343,12 @@ test_redacted_output() {
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
   # Check that the actual secret is NOT in output
-  if echo "$output" | grep -q "$AWS_FIX"; then
+  if grep -q "$AWS_FIX" <<<"$output"; then
     rm -rf "$tmpdir"
     return 1
   fi
   # Check that it shows only file:line:pattern
-  if echo "$output" | grep -q "secret.txt:1:aws_access_key"; then
+  if grep -q "secret.txt:1:aws_access_key" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -373,7 +373,7 @@ test_multiple_secrets() {
 
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
   # Should find both
-  if echo "$output" | grep -q "aws_access_key" && echo "$output" | grep -q "github_pat"; then
+  if grep -q "aws_access_key" <<<"$output" && grep -q "github_pat" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else
@@ -432,7 +432,7 @@ test_secret_only_in_staged_diff() {
   # The secret is ONLY in the staged diff, not in HEAD
   # secret-scan should catch it via the staged diff scan
   output=$(bash "$SECRET_SCAN" 2>&1 || true)
-  if echo "$output" | grep -q "aws_access_key"; then
+  if grep -q "aws_access_key" <<<"$output"; then
     rm -rf "$tmpdir"
     return 0
   else

@@ -17,7 +17,7 @@ H0="$(sha "${S}")"
 OUT="$(bash "${SCRIPT}" --settings "${S}" --dry-run 2>&1)"; RC=$?
 [ ${RC} -eq 0 ] || fail "dry-run rc=${RC}"
 [ "$(sha "${S}")" = "${H0}" ] || fail "dry-run changed file"
-echo "${OUT}" | grep -q '^+.*"skills:fishjam": "name-only"' || fail "dry-run printed no diff"
+grep -q '^+.*"skills:fishjam": "name-only"' <<<"${OUT}" || fail "dry-run printed no diff"
 [ "$(nbak)" = "0" ] || fail "dry-run made backup"
 
 # 2 apply

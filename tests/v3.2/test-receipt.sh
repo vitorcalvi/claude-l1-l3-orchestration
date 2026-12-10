@@ -131,7 +131,7 @@ set -e
 # We can't easily simulate a crash, but we can verify the temp file pattern
 # by checking no .tmp files remain after successful write
 "$RECEIPT" write --repo "$REPO" --status PASS --exit 0 --job pass2 --logs "$LOGS" --store "$STORE" > /dev/null || fail 'write PASS2'
-find "$RECEIPT_DIR" -name "*.tmp" | grep -q . && fail "temp file left behind after write" || true
+[ -z "$(find "$RECEIPT_DIR" -name "*.tmp")" ] || fail "temp file left behind after write"
 
 DONE=1
 printf 'PASS test-receipt-v3.2: basic, truncated, invalid JSON, wrong schema/repo/status, last/show error handling, atomic write\n'
