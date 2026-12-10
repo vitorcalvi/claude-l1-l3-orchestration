@@ -17,7 +17,7 @@ b916fb586e507c8e  bin/fleet-metrics
 74eb2c8e3b8f8f51  bin/lab-ask
 b40d8d2034baaa39  bin/lab-fan
 173abbcf4177b0db  bin/lab-route
-a513e0eaeb9b9b21  bin/par
+6bc4eada6033dd58  bin/par
 f4d423113bf9a348  bin/receipt
 a03eb5147eb7c06a  bin/remote-worker
 1b694392b2c6a5b4  bin/swarm-bench
@@ -66,6 +66,7 @@ db1b410686895b84  tests/v3.2/run-offline.sh
 b000b328441d26a6  tests/v3.2/test-autonomy-eval.sh
 4764ecc85b313660  tests/v3.2/test-deadline-tree.sh
 3675b0f8cbd48e7d  tests/v3.2/test-deadlines.sh
+f702078e39437816  tests/v3.2/test-par.sh
 769a3fca74cb71ca  tests/v3.2/test-receipt.sh
 84335f4e758ac9f2  tests/v3.2/test-secret-scan.sh
 aaac8ffe7402c51b  tests/v3.2/test-send-journal.sh
