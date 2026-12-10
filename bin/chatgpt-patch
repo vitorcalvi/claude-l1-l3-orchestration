@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# chatgpt-patch: ChatGPT writes the change as a unified diff; git applies it. Zero Claude tokens on the happy path.
+# usage: chatgpt-patch (--task "spec" | --task-file F) [--test "cmd"] [--rounds N] [--max-lines N] [--edits] [--dry-run] FILE...
+#   --edits: SEARCH/REPLACE blocks instead of a diff (auto when any file > 15KB: big-file diffs drift).
+#   --task-file: use it for specs with ! $ ` (zsh history expansion breaks double-quoted --task).
+#   --test: run after applying; on failure the capped output goes back to ChatGPT for a corrected diff.
+#   Apply failures (bad hunk counts, context mismatch) also go back to ChatGPT with the error. N repair rounds (default 2).
+# Files are piped straight to ChatGPT (Claude never reads them). Secret-like files are refused.
+# exit: 0 applied (+tests pass) | 2 usage | 3 chatgpt failed | 4 no diff in reply | 5 diff did not apply | 7 tests still fail (reverted)
+set -uo pipefail
+TASK="" TEST="" ROUNDS=2 MAX=400 DRY=0 EDITS=0 FILES=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --task) TASK="$2"; shift 2 ;;
+    --task-file) TASK="$(cat "$2")"; shift 2 ;;
+    --test) TEST="$2"; shift 2 ;;
+    --rounds) ROUNDS="$2"; shift 2 ;;
+    --max-lines) MAX="$2"; shift 2 ;;
+    --dry-run) DRY=1; shift ;;
+    --edits) EDITS=1; shift ;;
+    -h|--help) sed -n 2,8p "$0"; exit 0 ;;
+    *) FILES+=("$1"); shift ;;
+  esac
+done
+[[ -n "$TASK" && ${#FILES[@]} -gt 0 ]] || { echo "chatgpt-patch: need --task/--task-file and files" >&2; exit 2; }
+git rev-parse --show-toplevel >/dev/null 2>&1 || { echo "chatgpt-patch: run inside a git repo" >&2; exit 2; }
+cd "$(git rev-parse --show-toplevel)" || exit 2
+OUT="$(git rev-parse --absolute-git-dir)/chatgpt-patch"; mkdir -p "$OUT"  # worktree-safe: .git may be a file
+for f in "${FILES[@]}"; do
+  [[ -f "$f" && $(wc -c < "$f") -gt 15000 ]] && EDITS=1
+  [[ "$f" =~ (\.env|secret|keystore|\.jks|\.p12|credentials) ]] && { echo "chatgpt-patch: refusing secret-like file $f" >&2; exit 2; }
+done
+
+files_block() {  # current file contents, with line numbers so hunk headers can be exact
+  for f in "${FILES[@]}"; do
+    echo; echo "=== FILE: $f ==="
+    if [[ -f "$f" ]]; then head -n "$MAX" "$f" | awk '{printf "%5d| %s\n", NR, $0}'; else echo "(does not exist yet)"; fi
+  done
+}
+RULES="Reply with ONLY one unified diff (git format, paths a/<path> b/<path>, relative to repo root) inside a single \`\`\`diff block.
+Context lines must be copied EXACTLY from the files below (without the 'NNNNN| ' line-number prefix). New files: --- /dev/null.
+Never edit or weaken existing test assertions. Keep existing code style. No prose outside the block."
+
+if [[ $EDITS -eq 1 ]]; then
+  MAX=100000  # edit blocks quote exact text, so send whole files
+  RULES="Reply with ONLY edit blocks, ALL inside ONE fenced code block that starts with \`\`\`text and ends with \`\`\` (outside a code block the newlines are lost). One block per change, exact format (no diff, no prose):
+FILE: path/relative/to/repo
+<<<<<<< SEARCH
+exact existing lines copied verbatim from the file (without the 'NNNNN| ' prefix), enough lines to be unique
+=======
+replacement lines
+>>>>>>> REPLACE
+New file: empty SEARCH section. Never edit or weaken existing test assertions. Keep existing code style."
+  PREV="$OUT/edits.txt"
+else
+  PREV="$OUT/change.diff"
+fi
+ask() {  # $1 = prompt file -> $OUT/reply.txt (+ $OUT/change.diff in diff mode)
+  "$HOME/.claude/bin/chatgpt-ask" --timeout 900 --file "$1" > "$OUT/reply.txt" 2>"$OUT/ask.err" || { echo "chatgpt-patch: chatgpt-ask failed (see $OUT/ask.err)" >&2; exit 3; }
+  if [[ $(wc -c < "$OUT/reply.txt") -lt 40 ]]; then  # header-only/empty capture: ask once more (nothing was applied yet)
+    echo "chatgpt-patch: reply too short ($(tr -d '\n' < "$OUT/reply.txt" | head -c 30)); asking once more" >&2
+    "$HOME/.claude/bin/chatgpt-ask" --timeout 900 --file "$1" > "$OUT/reply.txt" 2>"$OUT/ask.err" || { echo "chatgpt-patch: chatgpt-ask failed (see $OUT/ask.err)" >&2; exit 3; }
+  fi
+  if [[ $EDITS -eq 1 ]]; then
+    # keep only the fenced block(s): rendered prose flattens newlines; code blocks keep them
+    awk '/^```/{ on = !on; next } on' "$OUT/reply.txt" > "$OUT/edits.txt"
+    [[ -s "$OUT/edits.txt" ]] || cp "$OUT/reply.txt" "$OUT/edits.txt"
+    if ! grep -q '^<<<<<<< SEARCH' "$OUT/edits.txt"; then
+      grep -q '<<<<<<< SEARCH' "$OUT/reply.txt" && { echo "chatgpt-patch: edit blocks arrived without newlines (not in a code block) ($OUT/reply.txt)" >&2; return 4; }
+      echo "chatgpt-patch: no edit blocks in reply ($OUT/reply.txt)" >&2; exit 4
+    fi
+    return 0
+  fi
+  awk '/^```(diff|patch)?[[:space:]]*$/{ if (on) { exit } on=1; next } on' "$OUT/reply.txt" > "$OUT/change.diff"
+  if [[ ! -s "$OUT/change.diff" ]]; then sed -n '/^--- /,$p' "$OUT/reply.txt" > "$OUT/change.diff"; fi  # reply without a fence
+  [[ -s "$OUT/change.diff" ]] || { echo "chatgpt-patch: no diff in reply ($OUT/reply.txt)" >&2; exit 4; }
+}
+try_apply() {  # $1 = check|apply; plain first, then --recount (ChatGPT often miscounts hunk lines)
+  if [[ $EDITS -eq 1 ]]; then
+    if [[ "$1" == check ]]; then chatgpt-patch-edits --check "$OUT/edits.txt" 2>"$OUT/apply.err" >/dev/null; return; fi
+    rm -rf "$OUT/orig"; mkdir -p "$OUT/orig"
+    chatgpt-patch-edits --backup "$OUT/orig" "$OUT/edits.txt" 2>"$OUT/apply.err" >/dev/null || return 1
+    git diff HEAD -- "${FILES[@]}" > "$OUT/change.diff" 2>/dev/null; return 0
+  fi
+  local chk=(); [[ "$1" == check ]] && chk=(--check)
+  git apply ${chk[@]+"${chk[@]}"} --3way "$OUT/change.diff" 2>"$OUT/apply.err" && return 0
+  git apply ${chk[@]+"${chk[@]}"} --recount --whitespace=nowarn "$OUT/change.diff" 2>>"$OUT/apply.err" && return 0
+  git apply ${chk[@]+"${chk[@]}"} --recount -C1 --whitespace=nowarn "$OUT/change.diff" 2>>"$OUT/apply.err"
+}
+revert() {  # undo only what this patch touched
+  if [[ $EDITS -eq 1 ]]; then
+    (cd "$OUT/orig" 2>/dev/null && find . -type f) | while read -r f; do
+      f="${f#./}"
+      if [[ "$f" == *.new ]]; then rm -f "${f%.new}"; else cp "$OUT/orig/$f" "$f"; fi
+    done
+    return 0
+  fi
+  git apply -R --recount "$OUT/change.diff" 2>/dev/null || {
+    for f in "${FILES[@]}"; do git checkout -- "$f" 2>/dev/null || { git ls-files --error-unmatch "$f" >/dev/null 2>&1 || rm -f "$f"; }; done; }
+}
+
+{ echo "You are editing a git repo. Task: $TASK"; echo "$RULES"; files_block; } > "$OUT/prompt.txt"
+ask "$OUT/prompt.txt"
+for ((r = 0; ; r++)); do
+  if try_apply check; then
+    [[ $DRY -eq 1 ]] && { echo "chatgpt-patch: dry-run ok ($OUT/change.diff)"; exit 0; }
+    try_apply apply || { echo "chatgpt-patch: apply failed after check ($OUT/apply.err)" >&2; exit 5; }
+    [[ -z "$TEST" ]] && { echo "chatgpt-patch: applied $(git diff HEAD --stat | tail -1)"; exit 0; }
+    if bash -c "$TEST" > "$OUT/test.log" 2>&1; then
+      echo "chatgpt-patch: applied, tests pass $(git diff HEAD --stat | tail -1)"; exit 0
+    fi
+    [[ $r -ge $ROUNDS ]] && { revert; echo "chatgpt-patch: tests still fail after $r repair rounds; reverted ($OUT/test.log)" >&2; exit 7; }
+    echo "chatgpt-patch: tests fail; repair round $((r + 1))/$ROUNDS" >&2
+    { echo "Your diff for this task was applied but the tests fail. Task: $TASK"
+      echo "Test command: $TEST"; echo "Failure output (tail):"; grep -vE '^\s*$' "$OUT/test.log" | tail -n 80
+      echo "Previous answer:"; cat "$PREV"
+      echo "Fix the SOURCE (never edit or weaken existing tests; isolate shared state such as module-level caches between tests)."
+      echo "Reply with a NEW complete answer against the ORIGINAL files below (the previous change will be reverted first)."
+      echo "$RULES"; } > "$OUT/repair.txt"
+    revert
+    files_block >> "$OUT/repair.txt"
+  else
+    [[ $r -ge $ROUNDS ]] && { echo "chatgpt-patch: change does not apply after $r repair rounds ($OUT/apply.err); fall back to a Sonnet lane with $OUT/change.diff" >&2; exit 5; }
+    echo "chatgpt-patch: change does not apply; repair round $((r + 1))/$ROUNDS" >&2
+    { echo "Your change did not apply. Task: $TASK"; echo "Apply error:"; head -c 1500 "$OUT/apply.err"
+      echo "Previous answer:"; cat "$PREV"
+      echo "Regenerate it; copy existing lines exactly from the current files below."; echo "$RULES"; files_block; } > "$OUT/repair.txt"
+  fi
+  ask "$OUT/repair.txt"
+done

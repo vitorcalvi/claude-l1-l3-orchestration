@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Apply SEARCH/REPLACE edit blocks from a ChatGPT reply (used by chatgpt-patch for large files).
+
+Block format:
+    FILE: path/relative/to/repo
+    <<<<<<< SEARCH
+    exact existing lines (empty for a new file)
+    =======
+    replacement lines
+    >>>>>>> REPLACE
+
+usage: chatgpt-patch-edits [--check] [--backup DIR] REPLY
+Each SEARCH must match exactly once in its file (a trailing-whitespace-tolerant match is tried second).
+exit: 0 ok | 1 a block failed (reason on stderr, all files untouched) | 2 no blocks found
+"""
+import os, re, sys
+
+BLOCK = re.compile(r'^FILE:\s*(?P<path>\S+)\s*\n<<<<<<< SEARCH\n(?P<search>.*?)^=======\n(?P<replace>.*?)^>>>>>>> REPLACE\s*$', re.S | re.M)
+NUM = re.compile(r'^\s*\d+\| ?', re.M)  # line-number prefixes copied from the prompt
+
+
+def norm(t):
+    return '\n'.join(l.rstrip() for l in t.split('\n'))
+
+
+def main():
+    args = sys.argv[1:]
+    check = '--check' in args
+    backup = None
+    if '--backup' in args:
+        i = args.index('--backup')
+        if i + 2 >= len(args) or args[i + 1].startswith('-'):
+            print('chatgpt-patch-edits: --backup needs a directory', file=sys.stderr)
+            return 2
+        backup = args[i + 1]
+    reply = open(args[-1]).read()
+    blocks = list(BLOCK.finditer(reply))
+    if not blocks:
+        print('no SEARCH/REPLACE blocks in reply', file=sys.stderr)
+        return 2
+    files = {}
+    for i, m in enumerate(blocks, 1):
+        path = m['path']
+        if path.startswith(('/', '..')) or '/../' in path:
+            print(f'block {i}: unsafe path {path}', file=sys.stderr)
+            return 1
+        root = os.path.realpath('.')
+        real, parent = os.path.realpath(path), os.path.realpath(os.path.dirname(path) or '.')
+        if not all(r == root or r.startswith(root + os.sep) for r in (real, parent)):
+            print(f'block {i}: path {path} resolves outside the repo root', file=sys.stderr)
+            return 1
+        search, replace = NUM.sub('', m['search']), NUM.sub('', m['replace'])
+        if path not in files:
+            files[path] = open(path).read() if os.path.exists(path) else None
+        cur = files[path]
+        if not search.strip():
+            if cur:
+                print(f'block {i}: empty SEARCH but {path} already exists', file=sys.stderr)
+                return 1
+            files[path] = replace
+            continue
+        if cur is None:
+            print(f'block {i}: {path} does not exist', file=sys.stderr)
+            return 1
+        n = cur.count(search)
+        if n == 1:
+            files[path] = cur.replace(search, replace, 1)
+            continue
+        if n == 0:  # retry ignoring trailing whitespace, line by line
+            lines, want = cur.split('\n'), norm(search).rstrip('\n').split('\n')
+            hits = [j for j in range(len(lines) - len(want) + 1) if [l.rstrip() for l in lines[j:j + len(want)]] == want]
+            if len(hits) == 1:
+                j = hits[0]
+                files[path] = '\n'.join(lines[:j] + replace.rstrip('\n').split('\n') + lines[j + len(want):])
+                continue
+            n = len(hits)
+        first = search.strip().split('\n')[0][:80]
+        print(f'block {i}: SEARCH matches {n} times in {path} (must be exactly 1); first line: {first!r}', file=sys.stderr)
+        return 1
+    if check:
+        print(f'ok: {len(blocks)} blocks, {len(files)} files')
+        return 0
+    for path, text in files.items():
+        if backup:
+            dst = os.path.join(backup, path)
+            os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)
+            if os.path.exists(path):
+                open(dst, 'w').write(open(path).read())
+            else:
+                open(dst + '.new', 'w').write('')  # marker: file was created
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        open(path, 'w').write(text)
+    print(f'applied: {len(blocks)} blocks, {len(files)} files')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

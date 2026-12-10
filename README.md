@@ -47,3 +47,9 @@ SCAN_EXTRA='<your name>|<your email user>' scripts/scan.sh
 ## License
 
 MIT
+
+## v3.2 lab tools (branch `feature/might-v3.2-public`)
+
+Added `bin/par` (run independent shell commands concurrently in one call; same-turn tool calls otherwise run serially), `bin/lab-ask` / `lab-fan` / `lab-route` (fan briefs out to ChatGPT browser tabs over a BrowserMCP bridge, capacity-weighted, with retry-on-"not sent"), `bin/chatgpt-ask` and `bin/chatgpt-patch` (+ `-edits`) built on them, `bin/code-lane`, and `tools/lab-fanout/providers.toon` (tab hints blanked).
+
+Requirements and caveats: a BrowserMCP launcher on `PATH` (see `lab-ask`), a logged-in Chrome ChatGPT session, and a turn-matcher module at `~/.claude/tools/chatgpt-turn-state/turn_state.py` (not included; `lab-ask` loads it). Routing docs and the parallelism check scripts are intentionally not exported.

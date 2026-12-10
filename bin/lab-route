@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+import argparse
+import csv
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CODE_CAPS = {"code_1shot", "code_multistep", "interactive_dashboard", "ts_strict", "dst_algo"}
+ORDER_CODE = ["chatgpt", "grok", "qwen"]
+ORDER_OTHER = ["chatgpt", "grok", "qwen"]
+
+
+def parse_toon(path: Path):
+    tables = {}
+    cur_name, cur_cols, cur_rows = None, None, []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line:
+            if cur_name:
+                tables[cur_name] = (cur_cols, cur_rows)
+                cur_name = None
+            continue
+        if line.endswith("}:") and "[" in line and "{" in line:
+            if cur_name:
+                tables[cur_name] = (cur_cols, cur_rows)
+            cur_name = line.split("[", 1)[0]
+            cols_str = line.split("{", 1)[1].rsplit("}:", 1)[0]
+            cur_cols = next(csv.reader([cols_str]))
+            cur_rows = []
+        elif cur_name:
+            vals = next(csv.reader([line]))
+            cur_rows.append(dict(zip(cur_cols, vals)))
+    if cur_name:
+        tables[cur_name] = (cur_cols, cur_rows)
+    return tables
+
+
+PROVIDER_SLOTS = {"chatgpt": 8}  # keep in sync with bin/lab-ask
+DEFAULT_SLOTS = 2
+
+
+def slot_count(name: str) -> int:
+    for key in ("LAB_SLOTS_" + re.sub(r"\W", "_", name).upper(), "LAB_SLOTS"):
+        value = os.environ.get(key, "")
+        if value.isdigit() and int(value) > 0:
+            return int(value)
+    return PROVIDER_SLOTS.get(name, DEFAULT_SLOTS)
+
+
+def cooling(busy_dir: Path, name: str) -> bool:
+    # lab-ask writes lab-<name>.cooldown ("<epoch> <reason>") after a CAPTCHA or limit reply.
+    try:
+        return float((busy_dir / f"lab-{name}.cooldown").read_text().split()[0]) > time.time()
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def is_busy(busy_dir: Path, name: str) -> bool:
+    # A provider is busy only when every parallel slot is held (see Slots in bin/lab-ask).
+    return all(slot_held(busy_dir / (f"lab-{name}.lock" if i == 0 else f"lab-{name}.{i}.lock"))
+               for i in range(slot_count(name)))
+
+
+def slot_held(lock_path: Path) -> bool:
+    if not lock_path.exists():
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return True
+
+
+def select_provider(cap: str, code_only: bool, exclude: set, reg_path: Path, busy_dir: Path) -> str:
+    tables = parse_toon(reg_path)
+    prov_rows = {r["name"]: r for r in tables["providers"][1]}
+    cap_cols, cap_rows = tables["caps"]
+    if cap not in cap_cols or cap == "name":
+        sys.stderr.write(f"Unknown capability: {cap}\n")
+        sys.exit(2)
+
+    cap_map = {r["name"]: r[cap] for r in cap_rows}
+    order = ORDER_CODE if cap in CODE_CAPS else ORDER_OTHER
+
+    def eligible(statuses):
+        res = []
+        for name in order:
+            if name in exclude or name not in prov_rows:
+                continue
+            if code_only and prov_rows[name]["allow_code"].lower() != "true":
+                continue
+            if cap_map.get(name) in statuses:
+                res.append(name)
+        return res
+
+    cands = eligible({"PASS"}) or eligible({"PARTIAL", "THINKING"})
+    if not cands:
+        sys.stderr.write(f"No candidate for capability: {cap}\n")
+        sys.exit(3)
+
+    live = [n for n in cands if not cooling(busy_dir, n)]
+    if not live:
+        sys.stderr.write(f"All candidates for {cap} are cooling down (rate limited)\n")
+        sys.exit(4)
+    free = [n for n in live if not is_busy(busy_dir, n)]
+    return (free or live)[0]
+
+
+def run_selftest():
+    sample = """providers[3]{name,origin,tab_hint,allow_code,composer,send,stop,reply}:
+chatgpt,https://chatgpt.com/,,true,a,b,c,d
+qwen,https://chat.qwen.ai/,,false,a,b,c,d
+grok,https://grok.com/,,false,a,b,c,d
+
+caps[3]{name,code_1shot,code_multistep,interactive_dashboard,ts_strict,dst_algo,image,image_edit,video_t2v,video_i2v,audio,strict_json,negative_constraints,web_citations,data_analysis,long_context,false_premise,ptbr_sales,vision_upload}:
+chatgpt,PASS,PASS,PASS,PASS,THINKING,PASS,PASS,PASS,PASS,PASS,PASS,PARTIAL,PASS,PASS,PASS,THINKING,PASS,BLOCKED
+qwen,PASS,PASS,PASS,PASS,PASS,PASS,QUEUED,PASS,QUEUED,QUEUED,PASS,QUEUED,PASS,PASS,PASS,QUEUED,QUEUED,BLOCKED
+grok,PASS,PASS,PASS,PARTIAL,PASS,PASS,ERROR,PLAN_GATED,NA,PASS,PASS,PASS,PASS,PASS,PASS,PASS,PASS,BLOCKED
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = Path(tmp) / "providers.toon"
+        busy = Path(tmp) / "locks"
+        busy.mkdir()
+        reg.write_text(sample, encoding="utf-8")
+
+        def invoke(*args):
+            return subprocess.run(
+                [sys.executable, __file__, *args, "--registry", str(reg), "--busy-dir", str(busy)],
+                capture_output=True, text=True, env=dict(os.environ, LAB_DISABLED="")
+            )
+
+        r1 = invoke("video_t2v")
+        assert r1.returncode == 0 and r1.stdout.strip() == "chatgpt", r1
+        r2 = invoke("web_citations", "--code")
+        assert r2.returncode == 0 and r2.stdout.strip() == "chatgpt", r2
+        r3 = invoke("vision_upload")
+        assert r3.returncode == 3, r3
+        r4 = invoke("code_multistep", "--exclude", "chatgpt", "--code")
+        assert r4.returncode == 3, r4
+        r5 = invoke("image_edit")
+        assert r5.returncode == 0 and r5.stdout.strip() != "grok", r5
+        (busy / "lab-chatgpt.cooldown").write_text("%d captcha\n" % (time.time() + 600))
+        r7 = invoke("video_t2v")
+        assert r7.returncode == 0 and r7.stdout.strip() == "qwen", r7
+        (busy / "lab-qwen.cooldown").write_text("%d captcha\n" % (time.time() + 600))
+        r8 = invoke("video_t2v")
+        assert r8.returncode == 4, r8
+    print("SELFTEST PASS")
+    sys.exit(0)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="lab-route")
+    p.add_argument("capability", nargs="?")
+    p.add_argument("--code", action="store_true")
+    p.add_argument("--exclude", default="")
+    p.add_argument("--registry", default=os.environ.get("LAB_PROVIDERS", "~/.claude/tools/lab-fanout/providers.toon"))
+    p.add_argument("--busy-dir", default=os.environ.get("LAB_LOCK_DIR") or "~/.claude/locks")
+    p.add_argument("--selftest", action="store_true")
+    args = p.parse_args()
+
+    if args.selftest:
+        run_selftest()
+    if not args.capability:
+        p.error("CAPABILITY is required unless --selftest is given")
+
+    exclude = {x.strip() for x in args.exclude.split(",") if x.strip()}
+    exclude |= {x.strip() for x in os.environ.get("LAB_DISABLED", "grok,qwen").split(",") if x.strip()}
+    chosen = select_provider(
+        args.capability,
+        args.code,
+        exclude,
+        Path(args.registry).expanduser(),
+        Path(args.busy_dir).expanduser(),
+    )
+    print(chosen)
+
+
+if __name__ == "__main__":
+    main()

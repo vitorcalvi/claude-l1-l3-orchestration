@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""chatgpt-ask: one-shot ChatGPT advisor over BrowserMCP (Chrome). Thin wrapper on lab-ask --provider chatgpt.
+
+Usage:
+  chatgpt-ask "prompt"                  new chat, print the answer
+  chatgpt-ask --file brief.md           prompt from file ('-' = stdin)
+  chatgpt-ask --url https://chatgpt.com/c/<id> "follow-up"   continue an existing chat
+Options: --timeout SEC (default 900); --pool fast|deep|<domain> (default fast; sets the answer-style prefix only,
+  slots are managed by lab-ask: 8 parallel ChatGPT tabs); --research (live web research with cited sources);
+  --out DIR (media files). stderr: tab id + chat URL; stdout: only the answer.
+Exit: 2 = BrowserMCP/ChatGPT problem, 3 = timeout, 4 = ChatGPT limit/error, 5 = truncated reply.
+Not supported (exit 2): --attach (file upload), --tab, --collect. Use --file with the text inline instead.
+Replaced the Safari-driven chatgpt-ask on 2026-12-10; there is no Safari dependency.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+LAB_ASK = Path(os.environ.get("CHATGPT_ASK_LAB_ASK") or "~/.claude/bin/lab-ask").expanduser()
+PREFIX = {
+    "fast": "Answer fast and concisely.\n\n",
+    "deep": "Think carefully and answer thoroughly, using only the provided context.\n\n",
+    "research": "Research this with live web search and read primary sources. End your reply with a \"Sources:\" section that lists every source as a full https:// URL in plain text, one per line (citation chips are not captured, so the URLs must be written out).\n\n",
+}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="chatgpt-ask", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("prompt", nargs="?")
+    ap.add_argument("--file")
+    ap.add_argument("--url")
+    ap.add_argument("--timeout", type=float, default=900)
+    ap.add_argument("--pool", default="fast")
+    ap.add_argument("--research", action="store_true")
+    ap.add_argument("--out")
+    for unsupported in ("--attach", "--tab", "--collect"):
+        ap.add_argument(unsupported, dest="unsupported_" + unsupported.strip("-"))
+    ap.add_argument("--close", action="store_true")  # accepted; lab-ask always closes its own tab
+    ap.add_argument("--lock-timeout")  # accepted and ignored (lab-ask slots wait up to 600 s)
+    args = ap.parse_args()
+
+    for name in ("attach", "tab", "collect"):
+        if getattr(args, "unsupported_" + name):
+            sys.stderr.write("chatgpt-ask: --%s is not supported over BrowserMCP; put the text in the prompt (--file) instead\n" % name)
+            return 2
+    if args.file:
+        prompt = sys.stdin.read() if args.file == "-" else Path(args.file).expanduser().read_text()
+    elif args.prompt:
+        prompt = args.prompt
+    else:
+        ap.error("a prompt or --file is required")
+    style = "research" if args.research else ("deep" if args.pool == "deep" else "fast")
+    # A follow-up in an existing chat gets no style prefix (the chat already carries its context).
+    full = prompt if args.url else PREFIX[style] + prompt
+
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as tf:
+        tf.write(full)
+        tmp = tf.name
+    try:
+        cmd = [str(LAB_ASK), "--provider", "chatgpt", "--file", tmp, "--timeout", str(args.timeout)]
+        if args.url:
+            cmd += ["--url", args.url]
+        if args.out:
+            cmd += ["--out", args.out]
+        return subprocess.run(cmd).returncode
+    finally:
+        os.unlink(tmp)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

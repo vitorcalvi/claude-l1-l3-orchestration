@@ -7,11 +7,14 @@ OUT="$(cd "$(dirname "$0")/.." && pwd)"
 copy() { [ -e "$1" ] || { echo "warn: missing $1, skipped" >&2; return 0; }; mkdir -p "$OUT/$(dirname "$2")"; cp "$1" "$OUT/$2"; }
 
 copy "$SRC/CLAUDE.md"                     CLAUDE.md
-copy "$SRC/settings.json"                 settings.example.json
+# settings.example.json is maintained by hand: the private settings carry personal skill overrides, local commands and paths.
 for f in l1-policy.py policy.toon post-compact-handoff.sh; do copy "$SRC/hooks/$f" "hooks/$f"; done
 for f in statusline.sh statusline-p10k.sh signal-bar.py signal-bar.json news-fetcher.sh news-bar.json l3-lanes-fetcher.sh l3-lanes.json hud-bg.sh; do
   copy "$SRC/$f" "statusline/$f"; done
 copy "$SRC/skills/dispatch/SKILL.md"      skills/dispatch/SKILL.md
+# v3.2 harness: ChatGPT-over-BrowserMCP lab tools and the par helper (routing docs and check scripts stay private: they name owner workflows)
+for f in par lab-ask lab-fan lab-route chatgpt-ask chatgpt-patch chatgpt-patch-edits code-lane; do copy "$SRC/bin/$f" "bin/$f"; done
+copy "$SRC/tools/lab-fanout/providers.toon" tools/lab-fanout/providers.toon
 for f in dispatch remote-worker dispatch-plan brief brief.py fleet-metrics; do copy "$BIN/$f" "bin/$f"; done
 
 # Placeholders. Personal values come from env so they never live in this repo.
@@ -35,6 +38,14 @@ for pair in ${PRIV_MAP:-}; do
   find "$OUT" -type f ! -path '*/.git/*' ! -path '*/scripts/*' ! -name README.md ! -name LICENSE -print0 |
     xargs -0 perl -pi -e "s#\\Q$from\\E#$to#g"
 done
+# lab-ask selftest uses fake credential strings to test its secret guard; split the literals so they do not trip secret scanners.
+perl -pi -e 's/AKIA(ABCDEFGHIJKLMNOP)/AKIA\" \"$1/g; s/Bearer( abcdefghijklmnopqrstuvwxyz0123)/Bear\" \"er$1/g' "$OUT/bin/lab-ask" 2>/dev/null || true
+# The kernel names the builder by its last octet; mask it (regex, so this script does not repeat the number).
+perl -pi -e 's/the \.\d+ builder/the remote builder/g' "$OUT/CLAUDE.md" 2>/dev/null || true
+# Browser tab ids are machine-specific hints: blank them in the provider registry and the lab-route fixture.
+perl -pi -e 's/,10\d{8},/,,/g' "$OUT/tools/lab-fanout/providers.toon" "$OUT/bin/lab-route" 2>/dev/null || true
+# lab-ask loads a private companion module (ChatGPT turn matcher); keep the dependency generic.
+perl -pi -e "s#'\\.claude/tools/[^']*turn_state\\.py'#'.claude/tools/chatgpt-turn-state/turn_state.py'#g" "$OUT/bin/lab-ask" 2>/dev/null || true
 python3 - "$OUT/settings.example.json" <<'PY'
 import json,sys
 p=sys.argv[1]; s=json.load(open(p))
