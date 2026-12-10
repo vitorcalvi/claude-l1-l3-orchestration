@@ -46,3 +46,4 @@ Public: close the PR / delete branch feature/might-v3.2-public (main untouched).
 - Truncation root cause found and fixed: virtualized CodeMirror code blocks (see docs/v3.2/patches/turn_state-codemirror-expand.diff). Probe: 4/4 code replies were 573-945 B before (cut after f6), 5-8 KB with def f30 after.
 - lab-fan now terminates its children on SIGTERM/SIGINT; lab-ask refuses to send if orphaned.
 - Hook audit (chunked ChatGPT): findings recorded in qualification-report.json, hooks left unmodified for owner decision.
+- Soak (~29 min total, 4 tabs): 108 jobs, 106 OK, 2 timeouts in one batch overlapping other lab load; idle re-run 64/64 OK; 0 truncated replies; latency p50 14.9 s, p95 37.0 s, p99 59.3 s.
