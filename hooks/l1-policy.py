@@ -1929,6 +1929,30 @@ _REMOTE_PREFIXES = frozenset(("sudo", "env", "command", "nohup", "time", "exec",
 _REMOTE_HALT = frozenset(("shutdown", "reboot", "poweroff", "halt"))
 
 
+_REDIRECT_TOKEN_RE = re.compile(r"^(?:\d*(?:>>?|<|>&|<&)|&>>?)$")
+
+
+def _strip_local_redirects(tokens):
+    """Drop shell redirections (`> f`, `>> f`, `2>&1`, `2> f`, `< f`) from an
+    ssh payload: the local shell applies them, they are not remote command text.
+    A bare-digit fd token directly before the operator goes with it."""
+    out = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if (tok.isdigit() and i + 1 < n and _REDIRECT_TOKEN_RE.match(tokens[i + 1])
+                and tokens[i + 1][:1] != "&"):
+            i += 1
+            continue
+        if _REDIRECT_TOKEN_RE.match(tok):
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _ssh_payloads(segments, policy):
     """Return the remote command text of every ssh segment ('' for a login)."""
     out = []
@@ -1949,7 +1973,7 @@ def _ssh_payloads(segments, policy):
                 i += 1
                 continue
             break
-        out.append(" ".join(rest[i:]))
+        out.append(" ".join(_strip_local_redirects(rest[i:])))
     return out
 
 

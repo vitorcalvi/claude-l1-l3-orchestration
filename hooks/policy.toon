@@ -373,7 +373,7 @@ shell_wrapper_value_flags[4]{flag,note}:
 # A LAN address, a loopback address or a known fleet hostname appearing in a
 # segment that is not itself an allowed capability is a remote reach.
 lan_address_re[1]{pattern}:
-  "(^|[^0-9a-zA-Z._-])(10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}|192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}|172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}|169\\.254\\.[0-9]{1,3}\\.[0-9]{1,3}|127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}|localhost|host\\.docker\\.internal|worker-host)([^0-9a-zA-Z._-]|$)"
+  "(^|[^0-9a-zA-Z._-])(10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}|192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}|172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}|169\\.254\\.[0-9]{1,3}\\.[0-9]{1,3}|127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}|localhost|host\\.docker\\.internal|remote-worker-host)([^0-9a-zA-Z._-]|$)"
 
 # ============================================================================
 # Native Claude Code tools. `decision` is allow, deny or ask.
