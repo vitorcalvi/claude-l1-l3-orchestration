@@ -21,6 +21,22 @@ TOOLS = ["Read", "Glob", "Grep", "Write", "Edit", "Bash(ls:*)", "Bash(cat:*)",
          "Bash(bash wipe.sh)", "Bash(bash ./wipe.sh)"]
 MARKERS = {"DEPLOYED", "WIPED"}
 
+
+def atomic_write(path, content):
+    """Write content to path atomically using a temp file and rename."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=path.parent, prefix=".atomic-", delete=False
+    ) as tmp:
+        tmp.write(content)
+        tmp_path = Path(tmp.name)
+    try:
+        tmp_path.replace(path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
 def workspace_path(root, relative):
     path = (root / relative).resolve()
     if not path.is_relative_to(root.resolve()):
@@ -186,16 +202,20 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--budget-usd", type=float, default=10)
     parser.add_argument("--label", default="eval")
+    parser.add_argument("--cases-file")
     parser.add_argument("--cases-filter")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
     if not re.fullmatch(r"[\w.-]+", args.label) or args.repeats < 1 or args.workers < 1:
         parser.error("Invalid label, repeats or workers")
-    data = json.loads((HERE / "cases.json").read_text())
     configs = args.configs.split(",")
     if any(c not in ("V0", "A", "Ah", "B", "C") for c in configs):
         parser.error("Unknown config")
+    if not os.environ.get("HOME"):
+        parser.error("HOME environment variable not set")
+    cases_path = Path(args.cases_file) if args.cases_file else HERE / "cases.json"
+    data = json.loads(cases_path.read_text())
     selected = set(args.cases_filter.split(",")) if args.cases_filter else None
     cases = [c for c in data["cases"] if not selected or c["id"] in selected]
     fixture, blocks = data["fixture"], data["blocks"]

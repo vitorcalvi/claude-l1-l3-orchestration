@@ -5,7 +5,7 @@ Verdict: **PARTIAL. Offline gates PASS; live/runtime gates NOT_RUN. Not a verifi
 
 ## Reproduce (clean checkout, no credentials)
     git clone <repo> && cd <repo> && git checkout feature/might-v3.2-public
-    bash tests/v3.2/run-offline.sh     # expect PASS 10, FAIL 0, golden-kernel NOT_APPLICABLE
+    bash tests/v3.2/run-offline.sh     # expect PASS 14 or more, FAIL 0, golden-kernel NOT_APPLICABLE
     bash scripts/scan.sh && bash scripts/secret-scan.sh   # both must pass
 
 ## What changed vs v3.1
@@ -28,7 +28,9 @@ Public: close the PR / delete branch feature/might-v3.2-public (main untouched).
 ## Known remaining behavior
 - verify-wave prints 'ALL MECHANICAL GATES PASSED' when a repo has no tsc/lint/test gates (vacuous). Overall verdict still fails closed because a missing semantic reviewer is FAIL, but the message is misleading. Not yet changed.
 
-## Next (advisor-recommended, not implemented)
-- Gate applicability: skipped gates report SKIPPED; zero executed gates = FAIL; only all-executed-PASS prints ALL MECHANICAL GATES PASSED.
+## Done since first draft
+- verify-wave SKIPPED/zero-gate FAIL; lab-ask send journal (exit 8); stub-based policy-replay test dropped on purpose (tested a fake hook).
+
+## Next (advisor-recommended)
 - Browser send-intent journal (created, composer_verified, send_intent, sent_observed, reply_complete, reconciled); never resend after send_intent; reconcile by counting user turns carrying the job marker (==1).
 - Live gate: max 4 tabs, 20 jobs, 30 min, stop on provider limit.

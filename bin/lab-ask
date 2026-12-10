@@ -377,6 +377,57 @@ def page_type_chunk(p):
 
 CHUNKED_FILL_CHARS = int(os.environ.get("LAB_CHUNKED_FILL_CHARS", "6000"))  # longer prompts are typed in chunks (paste turns them into attachments)
 CHUNK_CHARS = 1500
+EXIT_AMBIGUOUS_SEND = 8   # a journal for this job already exists: a send may have happened; never resend blindly
+
+
+def _journal_dir():
+    return Path(os.environ.get("LAB_JOURNAL_DIR") or "~/.claude/run/lab-journal").expanduser()
+
+
+def _fsync_dir(d):
+    fd = os.open(str(d), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def journal_begin(job_id):
+    """Write-ahead send intent. O_EXCL: raises FileExistsError if this job already reached the send step."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", job_id) or job_id in (".", ".."):
+        raise ValueError("invalid LAB_JOB_ID")
+    d = _journal_dir(); d.mkdir(parents=True, exist_ok=True)
+    path = d / (job_id + ".json")
+    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, json.dumps({"job": job_id, "state": "send_intent", "pid": os.getpid(), "t": time.time()}).encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_dir(d)
+    return path
+
+
+def journal_state(path, state):
+    if path is None:
+        return
+    tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
+    with open(tmp, "w") as f:
+        json.dump({"job": path.stem, "state": state, "pid": os.getpid(), "t": time.time()}, f)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(str(tmp), str(path))
+    _fsync_dir(path.parent)
+
+
+def journal_clear(path):
+    """Only for failures proven to happen BEFORE the send click."""
+    if path is not None:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 SEND_WAIT_SECS = 60.0       # long prompts keep the send button disabled for a while
 SHORT_REPLY_CHARS = 600     # a short reply this early is usually a progress/preamble line
 SHORT_REPLY_MIN_SECS = float(os.environ.get("LAB_SHORT_REPLY_MIN_SECS", "240"))
@@ -626,7 +677,7 @@ def release(mcp):
 def chatgpt_turn_module():
     # Load the same read-only DOM snapshot and completion policy as the HTTP bridge.
     import runpy
-    path = Path.home() / '.claude/tools/chatgpt-turn-state/turn_state.py'
+    path = Path.home() / '.claude/tools/cliproxyapi/chatgpt-web-provider/src/chatgpt_web_provider/turn_state.py'
     return runpy.run_path(str(path))
 
 
@@ -759,6 +810,14 @@ def execute_flow(args, p, prompt):
             sys.stderr.write("composer-check: %s\n" % json.dumps(same, ensure_ascii=False)[:300])
             if not (isinstance(same, dict) and same.get("ok") is True):
                 raise MCPError("ChatGPT composer did not contain exactly the requested prompt; not sent (%s)" % json.dumps(same, ensure_ascii=False)[:300])
+        jpath = None
+        if os.environ.get("LAB_JOB_ID"):
+            try:
+                jpath = journal_begin(os.environ["LAB_JOB_ID"])
+            except FileExistsError:
+                sys.stderr.write("send journal exists for LAB_JOB_ID=%s: a send may already have happened; refusing to send (exit %d)\n"
+                                 % (os.environ["LAB_JOB_ID"], EXIT_AMBIGUOUS_SEND))
+                return EXIT_AMBIGUOUS_SEND
         t_send_limit = time.monotonic() + SEND_WAIT_SECS
         while True:
             send_res = mcp.page(page_send(p), "SEND")
@@ -767,10 +826,15 @@ def execute_flow(args, p, prompt):
                 break
             time.sleep(1.0)
         if not (isinstance(send_res, dict) and send_res.get("ok")):
+            journal_clear(jpath)  # page_send reports not-ok only before the click
             raise MCPError("send dispatch failed: %s" % send_res)
+        journal_state(jpath, "sent_observed")
 
         if turn:
-            return wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker)
+            rc_turn = wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker)
+            if rc_turn == 0:
+                journal_state(jpath, "reply_complete")
+            return rc_turn
 
         # 3. Confirm send progressed
         t_v_limit = time.monotonic() + 15.0
@@ -860,6 +924,7 @@ def execute_flow(args, p, prompt):
 
         sys.stdout.write(final_text + "\n")
         sys.stderr.write("%s %s\n" % (tab_id, tab_url))
+        journal_state(jpath, "reply_complete")
         return 0
     finally:
         release(mcp)

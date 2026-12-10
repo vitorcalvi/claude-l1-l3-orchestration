@@ -83,6 +83,12 @@ exec_gate() {
 gate() {
   local rc=0
   exec_gate "$2" | strip_ansi > "$LOG_DIR/$1.log" || rc=${PIPESTATUS[0]}
+  # A gate whose prerequisite is missing is SKIPPED, never counted as executed/PASS.
+  if [ "$rc" -eq 0 ] && grep -q '^__GATE_SKIPPED__' "$LOG_DIR/$1.log"; then
+    GATES_SKIPPED=$((GATES_SKIPPED + 1))
+  else
+    GATES_EXECUTED=$((GATES_EXECUTED + 1))
+  fi
   return "$rc"
 }
 
@@ -97,17 +103,27 @@ digest() {
       printf '%s\n' "$all"; } | head -n 200; }
 }
 
+GATES_EXECUTED=0; GATES_SKIPPED=0
+gates_ok_msg() {  # $1 = optional suffix
+  if [ "$GATES_SKIPPED" -eq 0 ] && [ "$GATES_EXECUTED" -gt 0 ]; then
+    echo "✅ ALL MECHANICAL GATES PASSED$1."
+  else
+    echo "⚠️ MECHANICAL GATES: $GATES_EXECUTED executed, $GATES_SKIPPED skipped$1 (not all gates ran)."
+  fi
+}
+
 run_gates() {
+  GATES_EXECUTED=0; GATES_SKIPPED=0
   rm -f "$LOG_DIR/tsc.log" "$LOG_DIR/lint.log" "$LOG_DIR/test.log"
   echo "=== [Gate 1/3] TypeScript Compiler ($([ "$REMOTE" = 1 ] && echo "remote:$REMOTE_HOST" || echo local)) ==="
-  gate tsc 'if command -v npx >/dev/null && [ -f tsconfig.json ]; then npx tsc --noEmit --pretty false; fi' || return 1
+  gate tsc 'if command -v npx >/dev/null && [ -f tsconfig.json ]; then npx tsc --noEmit --pretty false; else echo "__GATE_SKIPPED__ tsc: no npx or tsconfig.json"; fi' || return 1
 
   echo "=== [Gate 2/3] Linter ==="
-  gate lint 'if npm run 2>/dev/null | grep -q lint; then npm run lint --quiet; fi' || return 1
+  gate lint 'if npm run 2>/dev/null | grep -q lint; then npm run lint --quiet; else echo "__GATE_SKIPPED__ lint: no lint script"; fi' || return 1
 
   echo "=== [Gate 3/3] Unit & Integration Tests ==="
   # runner-aware: jest-only flags break vitest (my-thoughts uses vitest)
-  gate test 'if npm run 2>/dev/null | grep -q test; then if grep -q "\"vitest\"" package.json; then CI=true npx vitest run; elif grep -q "\"jest\"" package.json; then CI=true npm test -- --watchAll=false --runInBand; else CI=true npm test; fi; fi' || return 1
+  gate test 'if npm run 2>/dev/null | grep -q test; then if grep -q "\"vitest\"" package.json; then CI=true npx vitest run; elif grep -q "\"jest\"" package.json; then CI=true npm test -- --watchAll=false --runInBand; else CI=true npm test; fi; else echo "__GATE_SKIPPED__ test: no test script"; fi' || return 1
   return 0
 }
 
@@ -210,7 +226,7 @@ fi
 FINAL_STATUS="PASS"
 while [ $ATTEMPT -le $MAX_RETRIES ]; do
   if run_gates; then
-    echo "✅ ALL MECHANICAL GATES PASSED."
+    gates_ok_msg ""
     break
   fi
 
@@ -223,7 +239,7 @@ while [ $ATTEMPT -le $MAX_RETRIES ]; do
       mkdir -p "${RUN_DIR}/logs"
       v31_last_repair
       if run_gates; then
-        echo "✅ ALL MECHANICAL GATES PASSED (after final Sonnet repair)."
+        gates_ok_msg " (after final Sonnet repair)"
         break
       fi
       echo "--- gate output (errors first, max 200 lines) ---"
@@ -259,6 +275,11 @@ BRIEF
     dispatch claude "$REPAIR_BRIEF" > "${RUN_DIR}/logs/${JOB_ID}-repair-${ATTEMPT}.log" 2>&1 || true
   fi
 done
+
+if [ "$FINAL_STATUS" = "PASS" ] && [ "$GATES_EXECUTED" -eq 0 ] && [ "${SWARM_VERIFY_ALLOW_NO_GATES:-0}" != "1" ]; then
+  echo "❌ ZERO MECHANICAL GATES EXECUTED ($GATES_SKIPPED skipped): no evidence, no PASS. Set SWARM_VERIFY_ALLOW_NO_GATES=1 to accept a gate-less repo." >&2
+  FINAL_STATUS="FAIL"
+fi
 
 if [ -n "$VER_PID" ]; then
   vrc=0; wait "$VER_PID" || vrc=$?

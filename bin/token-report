@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -125,14 +126,26 @@ def show_toon(rows, totals, grouping):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", default=str(Path.home() / ".claude" / "projects"))
+    parser.add_argument("--root", default=argparse.SUPPRESS)
     parser.add_argument("--since", type=parse_date)
     parser.add_argument("--project", metavar="SUBSTR")
     parser.add_argument("--session", metavar="ID-PREFIX")
     parser.add_argument("--by", choices=("session", "model", "agent"), default="session")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    root = Path(args.root).expanduser().resolve()
+
+    if hasattr(args, "root"):
+        root = Path(args.root).expanduser().resolve()
+    else:
+        # Check if HOME is unset or empty
+        home_env = os.environ.get("HOME", "")
+        if not home_env:
+            parser.error("HOME not set and no --root")
+        try:
+            root = Path.home().resolve() / ".claude" / "projects"
+        except RuntimeError:
+            parser.error("HOME not set and no --root")
+
     home = Path.home().resolve()
     prohibited = (home / ".ssh", home / ".secrets", home / ".claude" / "hooks")
     if any(root == path or path in root.parents for path in prohibited):

@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import re
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -124,7 +125,9 @@ def main():
                    "--timeout", str(args.timeout), "--new-tab"] + (["--code"] if args.code else [])
             reply = out / (job["id"] + (suffix + ".md" if suffix else ".md"))
             with open(reply, "w") as so, open(out / (job["id"] + suffix + ".err"), "w") as se:
-                rc = subprocess.run(cmd, stdout=so, stderr=se).returncode
+                # Stable per run dir + job + provider (not attempt): a re-run after a crash must not resend a prompt whose send may have happened.
+                jid = hashlib.sha256(("%s|%s|%s" % (out.resolve(), job["id"], prov)).encode()).hexdigest()[:32]
+                rc = subprocess.run(cmd, stdout=so, stderr=se, env=dict(os.environ, LAB_JOB_ID=jid)).returncode
             return rc, start, reply
 
     def run(job):
