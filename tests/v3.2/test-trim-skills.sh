@@ -18,7 +18,7 @@ H0="$(sha "${S}")"
 OUT="$(bash "${SCRIPT}" --settings "${S}" --dry-run 2>&1)"; RC=$?
 [ ${RC} -eq 0 ] || fail "dry-run rc=${RC}"
 [ "$(sha "${S}")" = "${H0}" ] || fail "dry-run changed file"
-echo "${OUT}" | grep -q '^+.*"skills:fishjam": "name-only"' || fail "dry-run printed no diff"
+grep -q '^+.*"skills:fishjam": "name-only"' <<<"${OUT}" || fail "dry-run printed no diff"
 [ "$(nbak)" = "0" ] || fail "dry-run made backup"
 
 # --- Test 2: apply makes changes atomically ---
@@ -71,7 +71,7 @@ bash "${SCRIPT}" --settings "${S}" >/dev/null 2>&1 || RC=$?
 # --- Test 9: atomic write test - verify no temp files left ---
 bash "${SCRIPT}" --settings "${S}" --dry-run >/dev/null 2>&1 || RC=$?
 [ ${RC} -eq 1 ] || fail "dry-run after invalid rc=${RC}"
-find "${T}" -name ".trim-*.tmp" | grep -q . && fail "temp file left behind" || true
+[ -z "$(find "${T}" -name ".trim-*.tmp")" ] || fail "temp file left behind"
 
 # --- Test 10: XDG_CONFIG_HOME fallback (no HOME) ---
 T2="$(mktemp -d)"

@@ -3,7 +3,7 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT_DIR="$(CDPATH= cd -- "${SCRIPT_DIR}/../.." && pwd)"
+ROOT_DIR="$(CDPATH="" cd -- "${SCRIPT_DIR}/../.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/autonomy-eval-v3.2.XXXXXX")"
 trap 'rm -rf "${TMP}"' EXIT
 

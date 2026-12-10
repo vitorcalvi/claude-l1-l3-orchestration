@@ -63,14 +63,14 @@ bf87670b4262a2d4  tests/v3.1/test-swarm-bench.sh
 22816b3107c1fa7f  tests/v3.1/test-token-report.sh
 423e5175acf1f6d9  tests/v3.1/test-trim-skills.sh
 db1b410686895b84  tests/v3.2/run-offline.sh
-d9014d27714de428  tests/v3.2/test-autonomy-eval.sh
+b000b328441d26a6  tests/v3.2/test-autonomy-eval.sh
 4764ecc85b313660  tests/v3.2/test-deadline-tree.sh
 3675b0f8cbd48e7d  tests/v3.2/test-deadlines.sh
 769a3fca74cb71ca  tests/v3.2/test-receipt.sh
 84335f4e758ac9f2  tests/v3.2/test-secret-scan.sh
 aaac8ffe7402c51b  tests/v3.2/test-send-journal.sh
 aa3190a0fde9c210  tests/v3.2/test-swarm-bench-fail.sh
-8337dd8597f56967  tests/v3.2/test-token-report.sh
-dc7e720570b5b084  tests/v3.2/test-trim-skills.sh
+ea4e88aefffbd461  tests/v3.2/test-token-report.sh
+3535d6e249ee7728  tests/v3.2/test-trim-skills.sh
 ab35d7b40484dc49  tests/v3.2/test-vacuous-gates.sh
 89d8e032f0444138  tools/lab-fanout/providers.toon

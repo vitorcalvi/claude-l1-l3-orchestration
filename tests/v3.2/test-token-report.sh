@@ -8,7 +8,6 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/token-report-v3.2.XXXXXX")"
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
 # Save original HOME
-ORIG_HOME="${HOME:-}"
 
 cleanup() {
   rc=$?
