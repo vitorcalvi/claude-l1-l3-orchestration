@@ -3,6 +3,8 @@
 b95f71c6a9be8376  CLAUDE.md
 2178a91359cb09e9  LICENSE
 e7c208614fdede72  README.md
+396815ea201f2d9d  bin/_deadline.sh
+c90bad808797dc08  bin/_swarm-lib.sh
 9c4739bea30c7f0b  bin/brief
 b0497600d10d079d  bin/brief.py
 16b9b92541cb4b2e  bin/chatgpt-ask
@@ -61,6 +63,7 @@ bf87670b4262a2d4  tests/v3.1/test-swarm-bench.sh
 22816b3107c1fa7f  tests/v3.1/test-token-report.sh
 637aafb77ef45b59  tests/v3.1/test-trim-skills.sh
 db1b410686895b84  tests/v3.2/run-offline.sh
+3675b0f8cbd48e7d  tests/v3.2/test-deadlines.sh
 75b086ff9e762735  tests/v3.2/test-receipt.sh
 7a3f34d92927ed05  tests/v3.2/test-secret-scan.sh
 89d8e032f0444138  tools/lab-fanout/providers.toon

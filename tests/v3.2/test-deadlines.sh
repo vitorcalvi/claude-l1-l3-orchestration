@@ -9,9 +9,9 @@ fail() { echo "FAIL test-deadlines: $*"; exit 1; }
 mkdir -p "$T/home/.claude/bin"
 for f in _swarm-lib.sh _deadline.sh receipt verify-wave; do cp "$ROOT/bin/$f" "$T/home/.claude/bin/" || fail "copy $f"; done
 R="$T/repo"; mkdir "$R"; cd "$R" || fail cd
-git init -q; git -c user.name=t -c user.email=t@example.test commit -q --allow-empty -m i
+git init -q; git -c user.name=t -c user.email=t@localhost commit -q --allow-empty -m i
 printf '{"scripts":{"test":"sleep 60"}}' > package.json; git add package.json
-git -c user.name=t -c user.email=t@example.test commit -qm p
+git -c user.name=t -c user.email=t@localhost commit -qm p
 start=$SECONDS
 HOME="$T/home" SWARM_VERIFY_GATE_DEADLINE=2 bash "$T/home/.claude/bin/verify-wave" >"$T/vw.out" 2>&1; rc=$?
 el=$((SECONDS - start))
