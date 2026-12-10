@@ -3,7 +3,7 @@
 b95f71c6a9be8376  CLAUDE.md
 2178a91359cb09e9  LICENSE
 e7c208614fdede72  README.md
-396815ea201f2d9d  bin/_deadline.sh
+604cdf0cbe1f892a  bin/_deadline.sh
 c90bad808797dc08  bin/_swarm-lib.sh
 9c4739bea30c7f0b  bin/brief
 b0497600d10d079d  bin/brief.py
@@ -26,8 +26,8 @@ a2cd6456b413b840  bin/verify-wave
 5dd82ccf90026091  docs/rules/pipeline.md
 6353f998502d233f  docs/rules/routing-registry.toon
 176c872863ad151e  docs/rules/routing.md
-1667948d9c51df52  docs/v3.2/QUALIFICATION.md
-55e5d402cab007e1  docs/v3.2/qualification-report.json
+c39010d6d1cd66c0  docs/v3.2/QUALIFICATION.md
+9b5899b0f7eae1e5  docs/v3.2/qualification-report.json
 5bb78f589b91a4a9  hooks/l1-policy.py
 911ba7bba26548cd  hooks/policy.toon
 0e6472ade4495536  hooks/post-compact-handoff.sh
