@@ -75,7 +75,7 @@ exec_gate() {
     # shellcheck disable=SC2086
     with_deadline "${SWARM_VERIFY_SSH_DEADLINE:-1200}" ssh $SSH_OPTS "$REMOTE_HOST" "cd \"$REMOTE_CD\" && bash -lc $(printf '%q' "$1")" 2>&1
   else
-    bash -c "$1" 2>&1
+    with_deadline "${SWARM_VERIFY_GATE_DEADLINE:-1800}" bash -c "$1" 2>&1
   fi
 }
 

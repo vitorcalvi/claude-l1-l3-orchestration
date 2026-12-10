@@ -5,6 +5,9 @@
 # Exit 0 = some engine finished; stdout tail + "ENGINE=<name>" line appended to the -o file. Exit 9 = all engines quota-blocked/failed.
 # Health: CODE_LANE_HEALTH tracks engine cooldowns in JSON using CODE_LANE_COOLDOWN (default 3600s).
 set -u
+# shellcheck source=/dev/null
+. "$(dirname "$0")/_deadline.sh"
+LANE_DEADLINE="${CODE_LANE_TIMEOUT:-1800}"
 DIR=""; OUT=""; RO=0; PROMPT=""; MODEL_FIRST=""
 while [ $# -gt 0 ]; do case "$1" in
   -C) DIR=$2; shift 2;; -o) OUT=$2; shift 2;; -r) RO=1; shift;; -m) MODEL_FIRST=$2; shift 2;; --file) PROMPT=$(cat "$2"); shift 2;; *) PROMPT=$1; shift;; esac; done
@@ -50,7 +53,7 @@ if cooling codex; then note "skip codex cooling"
 else
   note "try codex"
   SB=workspace-write; [ $RO = 1 ] && SB=read-only
-  codex exec -s $SB -C "$DIR" -o "$OUT" "## execution: local
+  with_deadline "$LANE_DEADLINE" codex exec -s $SB -C "$DIR" -o "$OUT" "## execution: local
 $PROMPT" < /dev/null > "$LOG.codex" 2>&1; rc=$?
   if [ $rc = 0 ] && [ -s "$OUT" ] && ! grep -qiE "ERROR: .*usage limit" "$LOG.codex"; then echo "ENGINE=codex" >> "$OUT"; note "codex ok"; exit 0; fi
   [ $rc != 0 ] && limited_tail "$LOG.codex" && set_cooldown codex
@@ -70,7 +73,7 @@ done
 for M in "${AGY_MODELS[@]}"; do
   cooling "agy:$M" && { note "skip agy:$M cooling"; continue; }
   note "try agy $M"
-  ( cd "$DIR" && agy --model "$M" --mode $MODE --add-dir "$DIR" --print "$P2" ) < /dev/null > "$LOG.$M" 2>&1; rc=$?
+  ( cd "$DIR" && with_deadline "$LANE_DEADLINE" agy --model "$M" --mode $MODE --add-dir "$DIR" --print "$P2" ) < /dev/null > "$LOG.$M" 2>&1; rc=$?
   if [ $rc = 0 ] && [ -s "$LOG.$M" ] && ! head -c 600 "$LOG.$M" | grep -qiE "$LIMIT_RE"; then
     cp "$LOG.$M" "$OUT"; echo "ENGINE=agy:$M" >> "$OUT"; note "agy $M ok"; exit 0; fi
   [ $rc != 0 ] && limited_head "$LOG.$M" && set_cooldown "agy:$M"

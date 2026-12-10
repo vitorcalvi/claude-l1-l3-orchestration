@@ -1,4 +1,4 @@
-ffb5c4ca35ba4f74  .github/workflows/qualify.yml
+205839252f8f5b18  .github/workflows/qualify.yml
 38275a7237dcba9f  .gitignore
 b95f71c6a9be8376  CLAUDE.md
 2178a91359cb09e9  LICENSE
@@ -8,7 +8,7 @@ b0497600d10d079d  bin/brief.py
 16b9b92541cb4b2e  bin/chatgpt-ask
 11a61299cccd7414  bin/chatgpt-patch
 24cbb0749c6f4e9a  bin/chatgpt-patch-edits
-646d8a045fb1a9b3  bin/code-lane
+b33c1de658e6c6ea  bin/code-lane
 2f8e8c4a9662da3a  bin/dispatch
 001f7591d41d50f0  bin/dispatch-plan
 b916fb586e507c8e  bin/fleet-metrics
@@ -20,12 +20,12 @@ f4d423113bf9a348  bin/receipt
 a03eb5147eb7c06a  bin/remote-worker
 1b694392b2c6a5b4  bin/swarm-bench
 3c268e48f5a61e77  bin/token-report
-f717564165682882  bin/verify-wave
+a2cd6456b413b840  bin/verify-wave
 5dd82ccf90026091  docs/rules/pipeline.md
 6353f998502d233f  docs/rules/routing-registry.toon
 176c872863ad151e  docs/rules/routing.md
-2a7a94be99b5951d  docs/v3.2/QUALIFICATION.md
-3e38f60bf012cf05  docs/v3.2/qualification-report.json
+1667948d9c51df52  docs/v3.2/QUALIFICATION.md
+55e5d402cab007e1  docs/v3.2/qualification-report.json
 5bb78f589b91a4a9  hooks/l1-policy.py
 911ba7bba26548cd  hooks/policy.toon
 0e6472ade4495536  hooks/post-compact-handoff.sh
