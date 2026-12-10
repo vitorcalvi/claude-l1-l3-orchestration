@@ -1,0 +1,158 @@
+#!/bin/bash
+set -u
+
+usage() {
+  printf 'Usage: %s [--list] [--only NAME] [--full]\n' "$0" >&2
+  exit 2
+}
+
+full=0
+list=0
+only=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --full) full=1; shift ;;
+    --list) list=1; shift ;;
+    --only)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+      only=$2
+      shift 2 ;;
+    *) usage ;;
+  esac
+done
+
+root=${SWARM_BENCH_ROOT:-${HOME}/.claude}
+out=${SWARM_BENCH_OUT:-${HOME}/.claude/run/bench}
+token_report=${TOKEN_REPORT:-${HOME}/.claude/bin/token-report}
+if [ "${SWARM_BENCH_SUITES+x}" = x ]; then
+  suite_data=$SWARM_BENCH_SUITES
+else
+  suite_data=$(cat <<'SUITES'
+kernel|bin/kernel-tests
+v31|bash tests/v3.1/run-all.sh
+token_report|bash tests/v3.1/test-token-report.sh
+receipt|bash tests/v3.1/test-receipt.sh
+trim_skills|bash tests/v3.1/test-trim-skills.sh
+routing_drift|bash tests/v3.1/test-routing-drift.sh
+policy_replay|bash tests/policy-replay/test_replay.sh
+SUITES
+)
+fi
+if [ "$full" -eq 1 ]; then
+  suite_data="${suite_data}
+smoke|bash tests/pipeline/pipeline-smoke.sh"
+fi
+
+names=()
+commands=()
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -n "$line" ] || continue
+  case "$line" in *'|'*) ;; *) usage ;; esac
+  name=${line%%|*}
+  cmd=${line#*|}
+  case "$name" in ''|*[!a-zA-Z0-9_-]*) usage ;; esac
+  [ -n "$cmd" ] || usage
+  for ((j=0; j<${#names[@]}; j++)); do
+    [ "${names[$j]}" != "$name" ] || usage
+  done
+  names[${#names[@]}]=$name
+  commands[${#commands[@]}]=$cmd
+done <<< "$suite_data"
+[ "${#names[@]}" -gt 0 ] || usage
+
+if [ "$list" -eq 1 ]; then
+  for ((i=0; i<${#names[@]}; i++)); do
+    printf '%s|%s\n' "${names[$i]}" "${commands[$i]}"
+  done
+  exit 0
+fi
+if [ -n "$only" ]; then
+  found=0
+  for name in "${names[@]}"; do
+    [ "$name" != "$only" ] || found=1
+  done
+  [ "$found" -eq 1 ] || usage
+fi
+[ -d "$root" ] || { printf 'Missing suite root: %s\n' "$root" >&2; exit 1; }
+
+stamp="$(date -u '+%Y%m%dT%H%M%SZ')-$$"
+run_dir="${out}/${stamp}"
+mkdir -p "$run_dir" || exit 1
+started=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+manifest="${run_dir}/.suites"
+: > "$manifest" || exit 1
+passed=0
+failed=0
+executed=0
+summary=''
+for ((i=0; i<${#names[@]}; i++)); do
+  name=${names[$i]}
+  cmd=${commands[$i]}
+  if [ -n "$only" ] && [ "$name" != "$only" ]; then
+    continue
+  fi
+  log="${run_dir}/${name}.log"
+  begin=$(date +%s)
+  (cd "$root" && bash -c "$cmd") > "$log" 2>&1
+  result=$?
+  end=$(date +%s)
+  seconds=$((end - begin))
+  [ "$seconds" -ge 0 ] || seconds=0
+  if [ "$result" -eq 0 ]; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1))
+  fi
+  executed=$((executed + 1))
+  summary="${summary}  ${name},${result},${seconds}
+"
+  printf '%s\0%s\0%s\0%s\0%s\0' "$name" "$cmd" "$result" "$seconds" "$log" >> "$manifest"
+done
+finished=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+host=$(hostname 2>/dev/null || printf 'unknown')
+token_output="${run_dir}/.tokens"
+if ! "$token_report" --since "$started" --json > "$token_output" 2>/dev/null; then
+  : > "$token_output"
+fi
+
+if ! python3 - "${out}/${stamp}.json" "$started" "$finished" "$host" "$manifest" "$token_output" "$passed" "$failed" <<'PY'
+import json
+import sys
+from collections import deque
+
+output, started, finished, host, manifest, token_file, passed, failed = sys.argv[1:]
+with open(manifest, 'rb') as stream:
+    fields = stream.read().split(b'\0')
+if fields[-1] == b'':
+    fields.pop()
+suites = []
+for i in range(0, len(fields), 5):
+    name, cmd, code, seconds, log_file = [item.decode('utf-8', 'replace') for item in fields[i:i + 5]]
+    with open(log_file, 'r', encoding='utf-8', errors='replace') as stream:
+        tail = [line.rstrip('\r\n') for line in deque(stream, maxlen=5)]
+    suites.append({'name': name, 'cmd': cmd, 'exit': int(code),
+                   'seconds': int(seconds), 'tail': tail})
+try:
+    with open(token_file, 'r', encoding='utf-8') as stream:
+        totals = json.load(stream).get('totals')
+    if not isinstance(totals, dict):
+        totals = None
+except (OSError, ValueError, AttributeError):
+    totals = None
+baseline = {'schema': 'swarm-bench/v1', 'started': started,
+            'finished': finished, 'host': host, 'suites': suites,
+            'passed': int(passed), 'failed': int(failed),
+            'claude_tokens': totals}
+with open(output, 'w', encoding='utf-8') as stream:
+    json.dump(baseline, stream, indent=2, ensure_ascii=False)
+    stream.write('\n')
+PY
+then
+  printf 'Failed to write benchmark JSON\n' >&2
+  exit 1
+fi
+rm -f "$manifest" "$token_output"
+printf 'suites[%s]{name,exit,seconds}:\n' "$executed"
+printf '%s' "$summary"
+printf 'passed: %s\nfailed: %s\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]

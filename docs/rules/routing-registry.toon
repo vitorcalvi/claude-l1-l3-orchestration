@@ -1,0 +1,15 @@
+# Owner decisions win; the kernel CLAUDE.md overrides this file; 2026-11-16.
+# Canonical routing registry. All routing documentation defers to these rows.
+routes[12]{task_class,first_lane,escalate_to,gate,max_attempts,rule}:
+  recon_bulk_read,chatgpt-ask,none,read-only,1,"Bulk reading and reconnaissance without project code edits"
+  repo_lookup,chatgpt-ask,Sonnet L1,read-only,1,"Read/Grep/Glob only; never edit files"
+  single_fix,chatgpt-patch,claude-sub sonnet,verify-wave,2,"chatgpt-patch first (owner 2026-12-10); Sonnet lane only after patch exit 5 or 7"
+  mechanical_multi_file_edit,swarm-dispatch lab lanes,Sonnet dispatch,verify-wave,2,"Mechanical edits only; disjoint owned paths; code-lane only if lab lanes are down"
+  multi_lane_wave,swarm-dispatch lab lanes,Opus L1,verify-wave,2,"Maximum 5 capability-routed lanes; subagents chatgpt only (Meta removed 2026-12-10); local Sonnet applies; no overlapping writes"
+  lab_lane,lab-route + lab-ask,local claude-sub sonnet,verify-wave,2,"LAB_DISABLED default grok,qwen; all lanes chatgpt"
+  coding_failover,code-lane codex,agy sonnet,verify-wave,3,"Codex only inside owner-approved code-lane failover or by owner exception"
+  plan_critique,chatgpt-ask,goldfish review,read-only,1,"Mandatory for >=3 files or schema or release or security or destructive work"
+  high_risk_design,goldfish review,Opus L1,read-only,2,"Fresh-context review; escalate unresolved Blocker or Major findings"
+  verification_gate,~/.claude/bin/verify-wave,Opus L1,verified receipt,1,"Only the gate runner can mark VERIFIED; worker claims are never proof"
+  android_build,expo-build-remote,remote builder,verify-wave,2,"Build on remote builder only; never build Android locally"
+  coordinator,Sonnet L1,Opus L1 -> owner,verified receipt,1,"Sonnet 5.5 medium L1 plans then verifies and merges; never writes project code"

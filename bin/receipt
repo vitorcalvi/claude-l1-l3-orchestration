@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Content-bound verification gate receipts (standard library only)."""
+
+import argparse
+import csv
+import datetime
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+COLUMNS = ("repo", "job", "status", "head_sha", "tree_hash", "finished_at")
+
+
+def digest_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def git(repo, *args, env=None):
+    if env is None:
+        env = os.environ.copy()
+        env.pop("GIT_INDEX_FILE", None)
+    result = subprocess.run(
+        ["git", *args], cwd=str(repo), env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if result.returncode:
+        raise RuntimeError("git {}: {}".format(" ".join(args), result.stderr.strip()))
+    return result.stdout.strip()
+
+
+def tree_hash(repo):
+    index = Path(git(repo, "rev-parse", "--git-path", "index"))
+    if not index.is_absolute():
+        index = repo / index
+    with tempfile.TemporaryDirectory(prefix="receipt-index-") as directory:
+        scratch = Path(directory) / "index"
+        if index.is_file():
+            shutil.copyfile(str(index), str(scratch))
+        env = os.environ.copy()
+        env["GIT_INDEX_FILE"] = str(scratch)
+        # Remove even tracked .integration files from the temporary index.
+        git(repo, "rm", "-r", "--cached", "--ignore-unmatch", "--", ".integration", env=env)
+        git(repo, "add", "-A", "--", ".", ":(exclude).integration", env=env)
+        return git(repo, "write-tree", env=env)
+
+
+def canonical_repo(value):
+    repo = Path(value).expanduser().resolve()
+    if not repo.is_dir():
+        raise RuntimeError("repository directory not found: {}".format(repo))
+    top = Path(git(repo, "rev-parse", "--show-toplevel")).resolve()
+    if top != repo:
+        raise RuntimeError("--repo must name the repository root: {}".format(top))
+    return repo
+
+
+def repo_key(repo):
+    return "{}-{}".format(
+        repo.name, hashlib.sha256(str(repo).encode("utf-8")).hexdigest()[:8]
+    )
+
+
+def store_dir(option):
+    base = option or os.environ.get("RECEIPT_STORE")
+    if not base:
+        home = os.environ.get("HOME")
+        if not home:
+            raise RuntimeError("HOME not set and no --store/RECEIPT_STORE provided")
+        base = str(Path(home) / ".claude/run/receipts-v2")
+    return Path(base).expanduser().resolve()
+
+
+def newest(directory):
+    if not directory.is_dir():
+        return None
+    return max(directory.glob("*.json"), key=lambda path: path.name, default=None)
+
+
+def regular_file(path):
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def write(args):
+    repo = canonical_repo(args.repo)
+    logs_dir = Path(args.logs).expanduser().resolve() if args.logs else None
+    logs = {}
+    if logs_dir is not None:
+        if not logs_dir.is_dir():
+            raise RuntimeError("logs directory not found: {}".format(logs_dir))
+        for path in sorted(logs_dir.iterdir()):
+            if regular_file(path):
+                logs[path.name] = digest_file(path)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    record = {
+        "schema": "receipt/v2",
+        "repo": str(repo),
+        "repo_key": repo_key(repo),
+        "head_sha": git(repo, "rev-parse", "HEAD"),
+        "tree_hash": tree_hash(repo),
+        "base": args.base,
+        "job": args.job,
+        "exit_code": args.exit_code,
+        "status": "VERIFIED" if args.status == "PASS" and args.exit_code == 0 else "FAILED",
+        "logs": logs,
+        "logs_dir": str(logs_dir) if logs_dir is not None else None,
+        "host": socket.gethostname(),
+        "finished_at": now.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+        "lanes": args.lanes,
+        "wall_s": args.wall_s,
+        "conflicts": args.conflicts,
+    }
+    directory = store_dir(args.store) / record["repo_key"]
+    directory.mkdir(parents=True, exist_ok=True)
+    safe_job = re.sub(r"[^A-Za-z0-9_.-]", "_", args.job).strip(".") or "job"
+    filename = "{}-{}.json".format(now.strftime("%Y%m%dT%H%M%S%fZ"), safe_job)
+    target = directory / filename
+    fd, temporary = tempfile.mkstemp(prefix=".receipt-", suffix=".tmp", dir=str(directory))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(record, output, sort_keys=True, indent=2)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    print(target)
+    return 0
+
+
+def check(args):
+    repo = canonical_repo(args.repo)
+    store = store_dir(args.store) / repo_key(repo)
+    if not store.is_dir():
+        print("NO_RECEIPT")
+        return 1
+    files = sorted(store.glob("*.json"), key=lambda p: p.name, reverse=True)
+    if not files:
+        print("NO_RECEIPT")
+        return 1
+    for file in files:
+        try:
+            record = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            continue  # skip invalid receipts, try next
+        if (record.get("schema") != "receipt/v2" or
+                record.get("repo") != str(repo) or
+                record.get("repo_key") != repo_key(repo)):
+            continue  # skip invalid receipts, try next
+        # Valid receipt found - check its status
+        status = record.get("status")
+        if status == "FAILED":
+            print("FAILED {}".format(record.get("job", "?")))
+            return 1
+        if status != "VERIFIED":
+            continue  # skip unknown status, try next
+        try:
+            current = tree_hash(repo)
+        except RuntimeError as error:
+            print("TREE_MISMATCH {}".format(error))
+            return 1
+        if record.get("tree_hash") != current:
+            print("TREE_MISMATCH expected={} actual={}".format(record.get("tree_hash"), current))
+            return 1
+        logs = record.get("logs")
+        directory = record.get("logs_dir")
+        if not isinstance(logs, dict) or (logs and not isinstance(directory, str)):
+            print("LOG_TAMPERED invalid_manifest")
+            return 1
+        for name, expected in sorted(logs.items()):
+            if (not isinstance(name, str) or name in (".", "..") or
+                    Path(name).name != name or not isinstance(expected, str)):
+                print("LOG_TAMPERED invalid_name={}".format(name))
+                return 1
+            path = Path(directory) / name
+            if not regular_file(path) or digest_file(path) != expected:
+                print("LOG_TAMPERED {}".format(name))
+                return 1
+        print("OK {} {}".format(record.get("job", "?"), current))
+        return 0
+    print("NO_RECEIPT")
+    return 1
+
+
+def last(args):
+    store = store_dir(args.store)
+    if args.repo:
+        repo = canonical_repo(args.repo)
+        directories = [store / repo_key(repo)]
+    else:
+        directories = sorted(path for path in store.iterdir() if path.is_dir()) if store.is_dir() else []
+    rows = []
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        for file in sorted(directory.glob("*.json"), key=lambda p: p.name, reverse=True):
+            try:
+                record = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                print("SKIP invalid_receipt={}".format(error), file=sys.stderr)
+                continue
+            rows.append([record.get(name, "") for name in COLUMNS])
+    print("receipts[{}]{{{}}}:".format(len(rows), ",".join(COLUMNS)))
+    for row in rows:
+        output = io.StringIO()
+        csv.writer(output, lineterminator="").writerow(["" if x is None else str(x) for x in row])
+        print("  " + output.getvalue())
+    return 0
+
+
+def show(args):
+    try:
+        record = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        print("show: invalid_receipt={}".format(error), file=sys.stderr)
+        return 1
+    print(json.dumps(record, sort_keys=True, indent=2))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="receipt")
+    commands = parser.add_subparsers(dest="command", required=True)
+    writer = commands.add_parser("write")
+    writer.add_argument("--repo", required=True)
+    writer.add_argument("--status", choices=("PASS", "FAIL"), required=True)
+    writer.add_argument("--exit", type=int, required=True, dest="exit_code")
+    writer.add_argument("--job", required=True)
+    writer.add_argument("--logs")
+    writer.add_argument("--base")
+    writer.add_argument("--lanes", type=int)
+    writer.add_argument("--wall-s", type=int)
+    writer.add_argument("--conflicts", type=int)
+    writer.add_argument("--store")
+    checker = commands.add_parser("check")
+    checker.add_argument("--repo", required=True)
+    checker.add_argument("--store")
+    latest = commands.add_parser("last")
+    latest.add_argument("--repo")
+    latest.add_argument("--store")
+    display = commands.add_parser("show")
+    display.add_argument("file")
+    args = parser.parse_args()
+    try:
+        return {"write": write, "check": check, "last": last, "show": show}[args.command](args)
+    except (OSError, RuntimeError, ValueError) as error:
+        print("receipt: {}".format(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

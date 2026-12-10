@@ -1,0 +1,25 @@
+--- current
++++ proposed
+@@ -105,7 +105,7 @@
+ #   * `bash_read_guards` keeps the three readers that can write in their
+ #     print-only form,
+ #   * `bash_read_denied_paths` carves credentials back out.
+-bash_read_any[31]{argv0,note}:
++bash_read_any[38]{argv0,note}:
+   pwd,print working directory
+   echo,print a literal
+   true,no-op
+@@ -137,6 +137,13 @@
+   stat,print file metadata
+   file,print the type of a file
+   find,walk a directory tree
++  ps,list processes
++  pgrep,find process ids
++  uptime,show system uptime
++  df,show disk availability
++  du,measure disk usage
++  sw_vers,read macos version
++  which,locate a command
+ 
+ # Restrictions on the arguments of a reader in `bash_read_any`. `mode` is how
+ # the guard is applied to the segment's arguments:

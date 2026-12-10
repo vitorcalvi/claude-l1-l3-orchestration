@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# ~/.claude/bin/verify-wave
+# Milestone 5: Mechanical Verification with Bounded Auto-Repair Loop
+#   verify-wave [--remote|--local] [--with-verifier <brief>]
+#   --remote   run tsc/lint/test on $SWARM_VERIFY_HOST (default fast-linux) in the matching repo path
+#              (default when SWARM_VERIFY_REMOTE=1; $SWARM_VERIFY_REMOTE_PATH overrides the path)
+#   --with-verifier <brief>  run `dispatch claude --report <brief>` in parallel; both must pass
+# A missing or failing semantic reviewer (dispatch) is FAIL, with or without --with-verifier.
+# Exit: 0 pass, 1 mechanical gates failed or EMPTY_DIFF, 2 usage, 4 verifier failed/rejected.
+set -euo pipefail
+
+# shellcheck disable=SC1090
+source "${HOME}/.claude/bin/_swarm-lib.sh"
+# shellcheck disable=SC1090
+source "${HOME}/.claude/bin/_deadline.sh"
+
+REMOTE=0
+[ "${SWARM_VERIFY_REMOTE:-0}" = "1" ] && REMOTE=1
+VERIFIER_BRIEF=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --remote) REMOTE=1 ;;
+    --local) REMOTE=0 ;;
+    --with-verifier)
+      [ $# -ge 2 ] || { echo "verify-wave: --with-verifier needs a brief path" >&2; exit 2; }
+      VERIFIER_BRIEF="$2"; shift ;;
+    -h|--help) sed -n 2,10p "$0"; exit 0 ;;
+    *) echo "verify-wave: unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+REPO="${PWD}"
+swarm_session_id >/dev/null  # set+export in this shell so later $(...) calls agree
+SESSION="$SWARM_SESSION"
+RUN_DIR="$(swarm_run_dir)"
+JOB_ID="$(swarm_job_id verify)"
+LOG_DIR="${REPO}/.integration/logs"
+mkdir -p "$LOG_DIR" "${REPO}/.integration"
+MAX_RETRIES=2
+ATTEMPT=0
+BASE="${SWARM_BASE:-main}"
+if git -C "$REPO" rev-parse --verify -q "$BASE" >/dev/null 2>&1; then
+  CUR=$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+  case "$BASE" in
+    "$CUR"|*/"$CUR") ON_BASE=1;;
+    *) ON_BASE=0;;
+  esac
+  if [ "$ON_BASE" = "0" ]; then
+    if MB=$(git -C "$REPO" merge-base "$BASE" HEAD 2>/dev/null); then
+      if git -C "$REPO" diff --quiet "$MB" HEAD 2>/dev/null && git -C "$REPO" diff --quiet HEAD 2>/dev/null && [ -z "$(git -C "$REPO" ls-files --others --exclude-standard ':!.integration' 2>/dev/null)" ]; then
+        echo "verify-wave: EMPTY_DIFF no changes vs $BASE" >&2
+        exit 1
+      fi
+    else
+      echo "verify-wave: warning: merge-base failed vs $BASE" >&2
+    fi
+  fi
+fi
+
+REMOTE_HOST="${SWARM_VERIFY_HOST:-fast-linux}"
+if [ -n "${SWARM_VERIFY_REMOTE_PATH:-}" ]; then
+  REMOTE_CD="$SWARM_VERIFY_REMOTE_PATH"
+elif [ "${REPO#"$HOME"/}" != "$REPO" ]; then
+  REMOTE_CD="\$HOME/${REPO#"$HOME"/}"
+else
+  REMOTE_CD="$REPO"
+fi
+
+strip_ansi() { sed $'s/\x1b\\[[0-9;?]*[A-Za-z]//g'; }
+
+# Run a shell snippet in the repo (locally or over ssh); stderr merged into stdout.
+exec_gate() {
+  if [ "$REMOTE" = "1" ]; then
+    # shellcheck disable=SC2086
+    with_deadline "${SWARM_VERIFY_SSH_DEADLINE:-1200}" ssh $SSH_OPTS "$REMOTE_HOST" "cd \"$REMOTE_CD\" && bash -lc $(printf '%q' "$1")" 2>&1
+  else
+    bash -c "$1" 2>&1
+  fi
+}
+
+# gate <name> <snippet>: log is ANSI-stripped; returns the snippet's exit code.
+gate() {
+  local rc=0
+  exec_gate "$2" | strip_ansi > "$LOG_DIR/$1.log" || rc=${PIPESTATUS[0]}
+  return "$rc"
+}
+
+# Failure digest: ERROR/FAIL lines first, then the rest, capped at 200 lines.
+digest() {
+  local f
+  for f in tsc lint test; do
+    if [ -s "$LOG_DIR/$f.log" ]; then echo "--- $f ---"; cat "$LOG_DIR/$f.log"; fi
+  done | { local all; all="$(cat)"
+    { printf '%s\n' "$all" | grep -iE 'error|fail' || true
+      echo "--- full output (tail) ---"
+      printf '%s\n' "$all"; } | head -n 200; }
+}
+
+run_gates() {
+  rm -f "$LOG_DIR/tsc.log" "$LOG_DIR/lint.log" "$LOG_DIR/test.log"
+  echo "=== [Gate 1/3] TypeScript Compiler ($([ "$REMOTE" = 1 ] && echo "remote:$REMOTE_HOST" || echo local)) ==="
+  gate tsc 'if command -v npx >/dev/null && [ -f tsconfig.json ]; then npx tsc --noEmit --pretty false; fi' || return 1
+
+  echo "=== [Gate 2/3] Linter ==="
+  gate lint 'if npm run 2>/dev/null | grep -q lint; then npm run lint --quiet; fi' || return 1
+
+  echo "=== [Gate 3/3] Unit & Integration Tests ==="
+  # runner-aware: jest-only flags break vitest (my-thoughts uses vitest)
+  gate test 'if npm run 2>/dev/null | grep -q test; then if grep -q "\"vitest\"" package.json; then CI=true npx vitest run; elif grep -q "\"jest\"" package.json; then CI=true npm test -- --watchAll=false --runInBand; else CI=true npm test; fi; fi' || return 1
+  return 0
+}
+
+# --- v3.1: Sonnet triage + Sonnet repair (only when swarm_v31) ---
+V31=0
+if type swarm_v31 >/dev/null 2>&1 && swarm_v31; then V31=1; fi
+
+# Emit +/-15 source lines around every file:line cited in the gate logs (repo-relative paths only).
+source_excerpts() {
+  local seen=" " n=0 f l a b ref
+  while IFS= read -r ref; do
+    f="${ref%%:*}"; l="${ref#*:}"; l="${l%%:*}"; l="${l%%,*}"
+    case "$f" in /*|*..*) continue ;; esac
+    [ -f "$REPO/$f" ] || continue
+    case "$seen" in *" $f:$l "*) continue ;; esac
+    seen="$seen$f:$l "
+    n=$((n + 1)); [ "$n" -le 20 ] || break
+    a=$((l - 15)); [ "$a" -ge 1 ] || a=1; b=$((l + 15))
+    echo "### $f:$l (lines $a-$b)"
+    awk -v s="$a" -v e="$b" 'NR>=s && NR<=e {printf "%d\t%s\n", NR, $0}' "$REPO/$f"
+  done < <(cat "$LOG_DIR"/tsc.log "$LOG_DIR"/lint.log "$LOG_DIR"/test.log 2>/dev/null \
+    | grep -oE '[A-Za-z0-9_./@-]+\.[A-Za-z0-9]+[:(][0-9]+' | sed -E 's/\(/:/' | awk '!s[$0]++')
+}
+
+# v31_triage: Sonnet compresses the gate logs to ~900 tokens of JSON in $LOG_DIR/triage.json
+v31_triage() {
+  local in="$LOG_DIR/triage_input.md" out="$LOG_DIR/triage.json"
+  {
+    echo "Compress these failing gate logs into about 900 tokens of JSON:"
+    echo '{"failures":[{"gate":"tsc|lint|test","file":"","line":0,"message":"","likely_cause":""}],"summary":""}'
+    echo "Reply with JSON only. Keep every file:line you cite exactly as it appears."
+    echo; echo "## TSC"; tail -n 120 "$LOG_DIR/tsc.log" 2>/dev/null || true
+    echo; echo "## LINT"; tail -n 120 "$LOG_DIR/lint.log" 2>/dev/null || true
+    echo; echo "## TEST"; tail -n 150 "$LOG_DIR/test.log" 2>/dev/null || true
+    echo; echo "## SOURCE EXCERPTS (+/-15 lines)"; source_excerpts
+  } > "$in"
+  if command -v claude-sub >/dev/null 2>&1 && claude-sub sonnet < "$in" > "$out" 2>"$LOG_DIR/triage.err"; then
+    [ -s "$out" ] && return 0
+  fi
+  return 1
+}
+
+# v31_repair <attempt>: one Sonnet repair in the worktree (cwd = $REPO).
+v31_repair() {
+  local brief="${REPO}/.integration/repair_brief.md"
+  if ! v31_triage; then
+    echo "verify-wave: sonnet triage unavailable; using raw log tails" >&2
+    { tail -n 80 "$LOG_DIR/tsc.log" 2>/dev/null; tail -n 80 "$LOG_DIR/lint.log" 2>/dev/null; tail -n 100 "$LOG_DIR/test.log" 2>/dev/null; } > "$LOG_DIR/triage.json" || true
+  fi
+  {
+    echo "# SURGICAL REPAIR BRIEF (Attempt $1, v3.1)"
+    echo "Fix exactly these compiler/lint/test failures in the current worktree. Do NOT refactor unrelated code. Fix the source, never weaken, skip, delete or edit assertions in tests to make them pass; if the test itself is wrong, stop and say so."
+    echo; echo "## Triage"; cat "$LOG_DIR/triage.json"
+    echo; echo "## Source excerpts"; source_excerpts
+  } > "$brief"
+  if command -v claude-sub >/dev/null 2>&1; then
+    ( cd "$REPO" && claude-sub sonnet --prio repair < "$brief" ) > "${RUN_DIR}/logs/${JOB_ID}-repair-$1.log" 2>&1 || true
+  else
+    echo "verify-wave: claude-sub missing; no repair run" >&2
+  fi
+}
+
+# v31_last_repair: 3rd and last attempt by Sonnet (claude-sub) with a condensed brief (cap ~2000 tokens = 8000 bytes).
+v31_last_repair() {
+  local brief="${REPO}/.integration/repair_brief_last.md"
+  v31_triage || echo "verify-wave: sonnet triage unavailable for final brief" >&2
+  {
+    echo "# SURGICAL REPAIR BRIEF (Attempt 3, Sonnet, v3.1)"
+    echo "Two Sonnet repairs failed. Fix exactly these failures in the current worktree. Do NOT refactor unrelated code. Fix the source, never weaken, skip, delete or edit assertions in tests to make them pass; if the test itself is wrong, stop and say so."
+    echo; echo "## Triage"; head -c 3600 "$LOG_DIR/triage.json" 2>/dev/null || true
+    echo; echo "## Failing tests"
+    grep -hE '^[[:space:]]*(FAIL |●|✕)' "$LOG_DIR/test.log" 2>/dev/null | awk '!s[$0]++' | head -n 20 || true
+    echo; echo "## git diff --stat"; (cd "$REPO" && git diff --stat "$(git merge-base "${SWARM_BASE:-main}" HEAD 2>/dev/null || echo HEAD)" 2>/dev/null | tail -n 30) || true
+    echo; echo "## Source excerpts (+/-15 lines)"; source_excerpts
+  } | head -c 8000 > "$brief"
+  if command -v claude-sub >/dev/null 2>&1; then
+    ( cd "$REPO" && claude-sub sonnet --prio repair < "$brief" ) \
+      > "${RUN_DIR}/logs/${JOB_ID}-repair-3.log" 2>&1 || true
+  else
+    echo "verify-wave: claude-sub missing; no final repair run" >&2
+  fi
+}
+
+# Optional parallel M5b verifier.
+VER_PID=""; VER_REPORT="${REPO}/.integration/verifier_report.md"; VER_STATUS="skipped"
+if [ -n "$VERIFIER_BRIEF" ]; then
+  if [ ! -f "$VERIFIER_BRIEF" ]; then
+    echo "verify-wave: verifier brief missing" >&2; exit 2
+  fi
+fi
+if [ -n "$VERIFIER_BRIEF" ] && ! command -v dispatch >/dev/null 2>&1; then
+  echo "verify-wave: semantic reviewer (dispatch) missing -> FAIL" >&2
+  VER_STATUS="FAIL"; VERIFIER_BRIEF=""
+elif [ -n "$VERIFIER_BRIEF" ]; then
+  ( dispatch claude --report "$VERIFIER_BRIEF" 2>&1 | strip_ansi > "$VER_REPORT"; exit "${PIPESTATUS[0]}" ) &
+  VER_PID=$!
+  echo "=== verifier launched in parallel (pid $VER_PID) ==="
+fi
+
+FINAL_STATUS="PASS"
+while [ $ATTEMPT -le $MAX_RETRIES ]; do
+  if run_gates; then
+    echo "✅ ALL MECHANICAL GATES PASSED."
+    break
+  fi
+
+  echo "--- gate output (errors first, max 200 lines) ---"
+  digest
+  ATTEMPT=$((ATTEMPT + 1))
+  if [ $ATTEMPT -gt $MAX_RETRIES ]; then
+    if [ "$V31" = "1" ] && [ "${SWARM_OPUS_REPAIR:-1}" != "0" ]; then
+      echo "⚠️ Sonnet repairs exhausted. Final attempt by Sonnet..."
+      mkdir -p "${RUN_DIR}/logs"
+      v31_last_repair
+      if run_gates; then
+        echo "✅ ALL MECHANICAL GATES PASSED (after final Sonnet repair)."
+        break
+      fi
+      echo "--- gate output (errors first, max 200 lines) ---"
+      digest
+    fi
+    echo "❌ MECHANICAL GATES FAILED AFTER $MAX_RETRIES REPAIR ATTEMPTS."
+    FINAL_STATUS="FAIL"
+    break
+  fi
+
+  echo "⚠️ Gate failure detected (Attempt $ATTEMPT/$MAX_RETRIES). Compiling repair brief..."
+  if [ "$V31" = "1" ]; then
+    mkdir -p "${RUN_DIR}/logs"
+    v31_repair "$ATTEMPT"
+    continue
+  fi
+  REPAIR_BRIEF="${REPO}/.integration/repair_brief.md"
+  cat << BRIEF > "$REPAIR_BRIEF"
+# SURGICAL REPAIR BRIEF (Attempt $ATTEMPT)
+Fix the following exact compiler/lint/test failures. Do NOT refactor unrelated code.
+
+## TSC Output:
+$(tail -n 80 "$LOG_DIR/tsc.log" 2>/dev/null || true)
+
+## Lint Output:
+$(tail -n 80 "$LOG_DIR/lint.log" 2>/dev/null || true)
+
+## Test Output:
+$(tail -n 100 "$LOG_DIR/test.log" 2>/dev/null || true)
+BRIEF
+
+  if command -v dispatch >/dev/null 2>&1; then
+    dispatch claude "$REPAIR_BRIEF" > "${RUN_DIR}/logs/${JOB_ID}-repair-${ATTEMPT}.log" 2>&1 || true
+  fi
+done
+
+if [ -n "$VER_PID" ]; then
+  vrc=0; wait "$VER_PID" || vrc=$?
+  if [ "$vrc" -eq 0 ] && ! grep -qiE 'STATUS:[[:space:]]*\**[[:space:]]*REJECTED' "$VER_REPORT"; then
+    VER_STATUS="PASS"
+  else
+    VER_STATUS="FAIL"
+    echo "❌ VERIFIER FAILED (exit $vrc); report: $VER_REPORT"
+    { grep -iE 'error|fail|reject' "$VER_REPORT" || true; echo "--- report ---"; cat "$VER_REPORT"; } | head -n 200
+  fi
+elif [ "$FINAL_STATUS" = "PASS" ]; then
+  # Legacy advisory audit (non-gating) when no verifier was requested.
+  AUDIT_BRIEF="${REPO}/.integration/audit_brief.md"
+  cat << BRIEF > "$AUDIT_BRIEF"
+# SEMANTIC VERIFIER AUDIT BRIEF
+Perform a read-only audit of the integrated branch before main promotion.
+- Check that all exported screens are registered and reachable in navigation.
+- Check that all TanStack Query mutations have error handling.
+- Verify Maestro testIDs exist in TSX trees.
+Output STATUS: APPROVED | REJECTED with concise bullet points.
+BRIEF
+  if ! command -v dispatch >/dev/null 2>&1; then
+    echo "verify-wave: semantic reviewer (dispatch) missing -> FAIL" >&2
+    VER_STATUS="FAIL"
+  else
+    arc=0
+    dispatch claude --report "$AUDIT_BRIEF" 2>&1 | strip_ansi > "$VER_REPORT" || arc=${PIPESTATUS[0]}
+    if [ "$arc" -eq 0 ] && ! grep -qiE 'STATUS:[[:space:]]*\**[[:space:]]*REJECTED' "$VER_REPORT"; then
+      VER_STATUS="PASS"
+    else
+      VER_STATUS="FAIL"
+      echo "❌ SEMANTIC REVIEWER FAILED (exit $arc); report: $VER_REPORT"
+    fi
+  fi
+fi
+
+EXIT=0
+if [ "$FINAL_STATUS" != "PASS" ]; then EXIT=1
+elif [ "$VER_STATUS" = "FAIL" ]; then EXIT=4; fi
+[ "$EXIT" -ne 0 ] && OVERALL="FAIL" || OVERALL="PASS"
+
+RECEIPT="$(jq -cn --arg id "$JOB_ID" --arg st "$OVERALL" --arg ses "$SESSION" --arg ver "$VER_STATUS" \
+  --arg mode "$([ "$REMOTE" = 1 ] && echo remote || echo local)" --argjson attempts "$([ "$ATTEMPT" -gt "$MAX_RETRIES" ] && echo "$MAX_RETRIES" || echo "$ATTEMPT")" --argjson ec "$EXIT" \
+  '{job_id:$id,session:$ses,type:"VERIFICATION_GATE",status:$st,mode:$mode,verifier:$ver,repair_attempts:$attempts,exit_code:$ec}')"
+printf '%s\n' "$RECEIPT" | swarm_atomic_write "${RUN_DIR}/receipts/${JOB_ID}.json"
+"${HOME}/.claude/bin/receipt" write --repo "$REPO" --status "$OVERALL" --exit "$EXIT" --job "$JOB_ID" --logs "$LOG_DIR" --base "$BASE" >/dev/null 2>&1 || echo "verify-wave: receipt v2 write failed" >&2
+printf '%s\n' "$RECEIPT"
+exit "$EXIT"
