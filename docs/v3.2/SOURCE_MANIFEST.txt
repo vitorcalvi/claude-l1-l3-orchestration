@@ -14,7 +14,7 @@ b33c1de658e6c6ea  bin/code-lane
 3ebc1d209eb423d7  bin/dispatch
 001f7591d41d50f0  bin/dispatch-plan
 b916fb586e507c8e  bin/fleet-metrics
-8a8ecca1a803d6d4  bin/lab-ask
+6e2b128a649f553e  bin/lab-ask
 35ba15bd5439915f  bin/lab-fan
 173abbcf4177b0db  bin/lab-route
 6bc4eada6033dd58  bin/par
@@ -69,6 +69,8 @@ b000b328441d26a6  tests/v3.2/test-autonomy-eval.sh
 4764ecc85b313660  tests/v3.2/test-deadline-tree.sh
 3675b0f8cbd48e7d  tests/v3.2/test-deadlines.sh
 972d13f34213f58c  tests/v3.2/test-integrate-keys.sh
+e973eaaa9042f768  tests/v3.2/test-lab-ask-journal-keep.sh
+b1ce9a533dbb25fd  tests/v3.2/test-lab-ask-wait.sh
 5c93702e44287061  tests/v3.2/test-lab-fan-guards.sh
 f9fd4535072f6967  tests/v3.2/test-lab-fan-rerun.sh
 92a02b8c6a864ca8  tests/v3.2/test-lab-fan-term.sh

@@ -4,6 +4,7 @@ import argparse
 import base64
 import csv
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -172,6 +173,10 @@ class MCP:
         )
         self.seq = 0
         self.buffer = bytearray()
+        # Per-run names: runs sharing one BrowserMCP JS runtime must never see (or close) each other's tab.
+        suffix = uuid.uuid4().hex[:12]
+        self.tab_var = "__labAskTab_" + suffix
+        self.created_var = "__labAskCreated_" + suffix
         self.handshake()
 
     def handshake(self):
@@ -231,6 +236,7 @@ class MCP:
             if len(self.buffer) > 80 * 1024 * 1024: raise MCPError("oversized MCP line")
 
     def js(self, script):
+        script = script.replace("__labAskTab", self.tab_var).replace("__labAskCreated", self.created_var)
         code = "JSON.stringify(await (async () => {\n" + script + "\n})())"
         result = self.call("tools/call", {"name": "js", "arguments": {"code": code}})
         if result.get("isError"): raise MCPError("js tool error: %s" % result.get("content"))
@@ -408,15 +414,58 @@ def journal_begin(job_id):
     return path
 
 
-def journal_state(path, state):
+def journal_state(path, state, **extra):
     if path is None:
         return
     tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
+    rec = {"job": path.stem, "state": state, "pid": os.getpid(), "t": time.time()}
+    rec.update(extra)
     with open(tmp, "w") as f:
-        json.dump({"job": path.stem, "state": state, "pid": os.getpid(), "t": time.time()}, f)
+        json.dump(rec, f)
         f.flush(); os.fsync(f.fileno())
     os.replace(str(tmp), str(path))
     _fsync_dir(path.parent)
+
+
+AUTO_JOURNAL_MAX_AGE = float(os.environ.get("LAB_AUTO_JOURNAL_MAX_AGE", str(6 * 3600)))
+
+
+def auto_job_id(out, provider, prompt):
+    """Journal key for direct (non lab-fan) runs: same output path + provider + prompt = same logical job."""
+    raw = "direct|%s|%s|%s" % (os.path.abspath(out) if out else "-", provider, hashlib.sha256(prompt.encode("utf-8")).hexdigest())
+    return "d-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def journal_peek(job_id):
+    try:
+        return json.loads((_journal_dir() / (job_id + ".json")).read_text())
+    except Exception:
+        return {}
+
+
+def journal_begin_auto(job_id):
+    """Like journal_begin, but a stale entry (older than the max age) or LAB_RESEND=1 lets the owner deliberately send again."""
+    try:
+        return journal_begin(job_id)
+    except FileExistsError:
+        path = _journal_dir() / (job_id + ".json")
+        try:
+            age = time.time() - path.stat().st_mtime
+        except FileNotFoundError:
+            age = AUTO_JOURNAL_MAX_AGE + 1
+        if os.environ.get("LAB_RESEND") == "1" or age > AUTO_JOURNAL_MAX_AGE:
+            journal_clear(path)
+            return journal_begin(job_id)  # a concurrent winner makes this raise FileExistsError to the caller
+        raise
+
+
+def finish_journal(path, auto):
+    """Reply fully read. lab-fan jobs keep the reply_complete record; direct runs leave nothing behind, so a later
+    deliberate re-run of the same prompt is not blocked."""
+    if auto:
+        journal_clear(path)
+    else:
+        journal_state(path, "reply_complete")
 
 
 def journal_clear(path):
@@ -658,18 +707,20 @@ def current_url(mcp):
         return ""
 
 
-def release(mcp):
+def release(mcp, keep=False):
     # Close tab if this run created it; release a claimed user tab otherwise.
+    # keep=True: the prompt was sent but no complete reply was read, so the tab may hold the only live copy of the answer.
     try:
         mcp.js("""
           /* LAB_RELEASE */
           const tab = globalThis.__labAskTab;
           if (!tab) return true;
-          if (globalThis.__labAskCreated) { await tab.close(); }
+          const keep = %s;
+          if (globalThis.__labAskCreated && !keep) { await tab.close(); }
           else { await tab.release(); }
           globalThis.__labAskTab = null;
           return true;
-        """)
+        """ % ("true" if keep else "false"))
     except Exception:
         pass
 
@@ -681,7 +732,10 @@ def chatgpt_turn_module():
     return runpy.run_path(str(path))
 
 
-def wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker=None):
+AWAY_GRACE_SECS = float(os.environ.get("LAB_AWAY_GRACE_SECS", "120"))
+
+
+def wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker=None, on_bind=None):
     deadline = time.monotonic() + args.timeout
     params = {"before": before, "prompt": prompt, "diagnostic": DEBUG}
     if marker:
@@ -690,20 +744,48 @@ def wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker=
     last, stable = None, 0
     header_skips = 0
     t_matched, t_diag = None, 0.0
+    away_since = None
+
+    def _raise_mcp_error(message):
+        # Print the last bound conversation so callers can continue it with --url instead of resending the prompt.
+        if bound is not None:
+            print(f"{tab_id} https://chatgpt.com/c/{bound}", file=sys.stderr, flush=True)
+        raise MCPError(message)
+
     while time.monotonic() < deadline:
         shot = mcp.page(turn["SNAPSHOT"], "POLL", params)
         if not isinstance(shot, dict):
-            raise MCPError("invalid ChatGPT turn snapshot")
+            _raise_mcp_error("invalid ChatGPT turn snapshot")
         if DEBUG:
             details = {key: shot.get(key) for key in ('home', 'composer', 'userCount', 'assistantCount', 'matched', 'state', 'generating', 'completed')}
             details.update(bound=bool(shot.get('id')), chars=len(shot.get('text') or ''), dom=shot.get('dom'), lengths=shot.get('matchLengths'))
             sys.stderr.write('CHATGPT_TURN ' + json.dumps(details) + '\n')
         if shot.get("paused"):
             raise RateLimited("ChatGPT challenge while waiting for reply")
-        if bound is not None and shot.get("id") != bound:
-            raise MCPError("ChatGPT conversation changed while awaiting reply")
-        if shot.get("matched"):
-            bound = shot["id"]
+        sid = shot.get("id") if isinstance(shot.get("id"), str) and shot.get("id") else None
+        if bound is not None:
+            if shot.get("matched") and sid:
+                if sid != bound:
+                    # The tab's /c/<id> URL changed but our prompt is the matched turn there: follow it, and say so.
+                    sys.stderr.write("conversation id changed %s -> %s while awaiting reply; rebinding (prompt matched)\n" % (bound, sid))
+                    bound = sid
+                    last, stable = None, 0
+                    if on_bind:
+                        on_bind(bound)
+                away_since = None
+            elif sid == bound:
+                away_since = None  # same conversation, turn not matched on this poll: keep waiting until the deadline
+            else:
+                # The tab left the bound conversation (URL id null or different) and our prompt is not matched there.
+                if away_since is None:
+                    away_since = time.monotonic()
+                    sys.stderr.write("tab left conversation %s (now %s) while awaiting reply; waiting up to %ds\n" % (bound, sid, AWAY_GRACE_SECS))
+                elif time.monotonic() - away_since >= AWAY_GRACE_SECS:
+                    _raise_mcp_error("ChatGPT conversation changed while awaiting reply")
+        if shot.get("matched") and sid:
+            if bound is None and on_bind:
+                on_bind(sid)
+            bound = sid
             if t_matched is None:
                 t_matched = time.monotonic()
         state = (shot.get("replyKey"), shot.get("text"), shot.get("state"), shot.get("mediaCount"), shot.get("mediaPending")) if shot.get("matched") and not shot.get("generating") else None
@@ -722,7 +804,7 @@ def wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker=
             if not isinstance(result, dict) or result.get("id") != bound or result.get("replyKey") != shot.get("replyKey") or result.get("text") != shot.get("text") or not (turn["ready"](result, stable, allow_media=True) or fallback_ready):
                 continue
             if not result.get("text") and not result.get("media"):
-                raise MCPError("completed ChatGPT turn had no extractable text or media")
+                _raise_mcp_error("completed ChatGPT turn had no extractable text or media")
             text = clean_reply(result["text"])
             if is_code_header_only(text) and header_skips < 20:
                 header_skips += 1  # keep polling (bounded): the code body renders after its header
@@ -736,13 +818,17 @@ def wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker=
             sys.stderr.write("%s https://chatgpt.com/c/%s\n" % (tab_id, bound))
             return 0
         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
-    sys.stderr.write("timeout waiting for a verified ChatGPT reply; closing owned tab\n")
+    if bound is not None:
+        print("%s https://chatgpt.com/c/%s" % (tab_id, bound), file=sys.stderr, flush=True)
+    sys.stderr.write("timeout waiting for a verified ChatGPT reply; the prompt was sent, tab left open (LAB_CLOSE_ON_FAIL=1 closes it)\n")
     return 3
 
 
 def execute_flow(args, p, prompt):
     mcp = MCP()
     tab_id, tab_url = None, None
+    sent = complete = auto = False
+    orig_prompt = prompt
     try:
         slot = getattr(args, "slot", 0) or 0
         mcp.js("await browser.nameSession(%s); return true;" % json.dumps("lab-ask-%s-%d" % (p["name"], slot)))
@@ -814,12 +900,19 @@ def execute_flow(args, p, prompt):
         if os.environ.get("LAB_JOB_ID") and os.getppid() == 1:
             sys.stderr.write("parent lab-fan is gone (orphaned) before send; not sending (exit 10)\n")
             return 10  # no journal written: the job stays retryable
-        if os.environ.get("LAB_JOB_ID"):
+        job_key = os.environ.get("LAB_JOB_ID")
+        if not job_key and not os.environ.get("LAB_NO_AUTO_JOURNAL"):
+            job_key = auto_job_id(getattr(args, "out", None), p["name"], orig_prompt)
+            auto = True
+        if job_key:
             try:
-                jpath = journal_begin(os.environ["LAB_JOB_ID"])
+                jpath = journal_begin_auto(job_key) if auto else journal_begin(job_key)
             except FileExistsError:
-                sys.stderr.write("send journal exists for LAB_JOB_ID=%s: a send may already have happened; refusing to send (exit %d)\n"
-                                 % (os.environ["LAB_JOB_ID"], EXIT_AMBIGUOUS_SEND))
+                prev = journal_peek(job_key)
+                hint = (" earlier conversation: %s;" % prev["url"]) if prev.get("url") else ""
+                sys.stderr.write("send journal exists for %s=%s: a send may already have happened;%s refusing to send (exit %d)%s\n"
+                                 % ("job" if auto else "LAB_JOB_ID", job_key, hint, EXIT_AMBIGUOUS_SEND,
+                                    "; deliberate re-send: LAB_RESEND=1" if auto else ""))
                 return EXIT_AMBIGUOUS_SEND
         t_send_limit = time.monotonic() + SEND_WAIT_SECS
         while True:
@@ -832,11 +925,15 @@ def execute_flow(args, p, prompt):
             journal_clear(jpath)  # page_send reports not-ok only before the click
             raise MCPError("send dispatch failed: %s" % send_res)
         journal_state(jpath, "sent_observed")
+        sent = True
 
         if turn:
-            rc_turn = wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker)
+            def _bound(cid):
+                journal_state(jpath, "sent_observed", url="https://chatgpt.com/c/%s" % cid)
+            rc_turn = wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker, on_bind=_bound)
             if rc_turn == 0:
-                journal_state(jpath, "reply_complete")
+                complete = True
+                finish_journal(jpath, auto)
             return rc_turn
 
         # 3. Confirm send progressed
@@ -859,7 +956,7 @@ def execute_flow(args, p, prompt):
             now = time.monotonic()
             if now >= deadline:
                 partial = clean_reply(prev_text or "")
-                sys.stderr.write("timeout waiting for reply; created tab closed, reply partial: %s %s\n" % (tab_id, current_url(mcp) or tab_url))
+                sys.stderr.write("timeout waiting for reply; prompt was sent, tab left open (LAB_CLOSE_ON_FAIL=1 closes it), reply partial: %s %s\n" % (tab_id, current_url(mcp) or tab_url))
                 if partial:
                     sys.stdout.write("[PARTIAL: lab-ask timed out before the reply finished]\n" + partial + "\n")
                 return 3
@@ -908,6 +1005,7 @@ def execute_flow(args, p, prompt):
             sleep_for = min(3.0, max(0.2, deadline - time.monotonic()))
             time.sleep(sleep_for)
 
+        complete = True  # reply read; the quality verdicts below do not need the tab
         # 5. Harvest media
         try:
             media_items = mcp.page(page_media(p), "MEDIA")
@@ -927,10 +1025,10 @@ def execute_flow(args, p, prompt):
 
         sys.stdout.write(final_text + "\n")
         sys.stderr.write("%s %s\n" % (tab_id, tab_url))
-        journal_state(jpath, "reply_complete")
+        finish_journal(jpath, auto)
         return 0
     finally:
-        release(mcp)
+        release(mcp, keep=sent and not complete and os.environ.get("LAB_CLOSE_ON_FAIL") != "1")
         mcp.close()
 
 
