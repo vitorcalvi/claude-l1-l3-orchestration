@@ -1,0 +1,1258 @@
+#!/usr/bin/env python3
+"""Send a prompt to a claimed Chrome AI chat tab over BrowserMCP stdio."""
+import argparse
+import base64
+import csv
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlparse
+
+DEFAULT_CMD = "~/.browsermcp/bin/browsermcp-launcher stdio"
+DEFAULT_REGISTRY = "~/.claude/tools/lab-fanout/providers.toon"
+ERROR_RE = re.compile(r"limit reached|usage cap|something went wrong|try again later", re.I)
+SECRET_RES = [re.compile(p) for p in (
+    r"AKIA[0-9A-Z]{16}",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"ghp_[A-Za-z0-9]{36,}",
+    r"gh[ousr]_[A-Za-z0-9]{36,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"glpat-[A-Za-z0-9_-]{20,}",
+    r"sk_live_[A-Za-z0-9]{16,}",
+    r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{20,}",
+    r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+    r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s:@]{4,}@",
+    r"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*[\"'][^\"'\s]{8,}[\"']",
+    r"sk-[A-Za-z0-9_-]{20,}",
+    r"xox[baprs]-[A-Za-z0-9-]{10,}",
+    r"AIza[0-9A-Za-z_-]{35}",
+)]
+HEADER_RE = re.compile(r"^providers\[(\d+)\]\{([^}]+)\}:\s*$")
+MIME_EXT = {
+    "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif",
+    "image/webp": "webp", "image/svg+xml": "svg", "image/avif": "avif",
+    "video/mp4": "mp4", "video/webm": "webm", "video/ogg": "ogv",
+    "audio/mpeg": "mp3", "audio/wav": "wav", "audio/x-wav": "wav",
+    "audio/ogg": "ogg", "audio/webm": "webm", "audio/mp4": "m4a",
+}
+
+
+class MCPError(Exception): pass
+
+
+class CallTimeout(MCPError): pass
+
+
+def registry(path):
+    lines = Path(path).expanduser().read_text(encoding="utf-8").splitlines()
+    meaningful = [(i, line.strip()) for i, line in enumerate(lines)
+                  if line.strip() and not line.lstrip().startswith("#")]
+    if not meaningful: raise ValueError("empty providers.toon")
+    first = meaningful[0][0]
+    for k in range(first + 1, len(lines)):
+        if not lines[k].strip():
+            meaningful = [m for m in meaningful if m[0] < k]
+            break
+    match = HEADER_RE.fullmatch(meaningful[0][1])
+    if not match: raise ValueError("expected providers[N]{...}: header")
+    fields = [part.strip() for part in match.group(2).split(",")]
+    expected = ["name", "origin", "tab_hint", "allow_code", "composer", "send", "stop", "reply"]
+    if fields != expected: raise ValueError("invalid providers.toon field names/order")
+    rows = []
+    for item in meaningful[1:]:
+        if re.match(r"^\w+\[\d+\]\{", item[1]): break  # next TOON table
+        rows.append(item)
+    if len(rows) != int(match.group(1)): raise ValueError("providers.toon row count differs from header")
+    providers = {}
+    for lineno, line in rows:
+        values = next(csv.reader([line], skipinitialspace=True, strict=True))
+        if len(values) != len(fields): raise ValueError("invalid CSV at line %d" % (lineno + 1))
+        provider = dict(zip(fields, [v.strip() for v in values]))
+        name = provider["name"]
+        parsed = urlparse(provider["origin"])
+        if not name or name in providers or parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError("invalid name or HTTPS origin at line %d" % (lineno + 1))
+        if not provider["composer"] or not provider["reply"]: raise ValueError("missing CSS selector at line %d" % (lineno + 1))
+        provider["allow_code"] = provider["allow_code"].lower() == "true"
+        providers[name] = provider
+    return providers
+
+
+def guard(prompt, provider, code):
+    if any(pattern.search(prompt) for pattern in SECRET_RES): raise PermissionError("secret pattern detected")
+    if (code or "```" in prompt) and not provider["allow_code"]: raise PermissionError("this provider is not approved for code")
+
+
+# Keep PROVIDER_SLOTS/DEFAULT_SLOTS and the cooldown file format in sync with bin/lab-route.
+PROVIDER_SLOTS = {"chatgpt": 8}
+DEFAULT_SLOTS = 2
+COOLDOWN_SECS = int(os.environ.get("LAB_COOLDOWN_SECS") or 1800)
+
+
+class RateLimited(MCPError): pass
+
+
+def slot_count(name):
+    for key in ("LAB_SLOTS_" + re.sub(r"\W", "_", name).upper(), "LAB_SLOTS"):
+        value = os.environ.get(key, "")
+        if value.isdigit() and int(value) > 0: return int(value)
+    return PROVIDER_SLOTS.get(name, DEFAULT_SLOTS)
+
+
+def lock_dir():
+    return Path(os.environ.get("LAB_LOCK_DIR") or "~/.claude/locks").expanduser()
+
+
+def cooldown_until(name):
+    try:
+        return float((lock_dir() / ("lab-%s.cooldown" % name)).read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def set_cooldown(name, reason):
+    lock_dir().mkdir(parents=True, exist_ok=True)
+    (lock_dir() / ("lab-%s.cooldown" % name)).write_text("%d %s\n" % (time.time() + COOLDOWN_SECS, reason))
+
+
+def slot_path(lock_dir, name, index):
+    # Slot 0 keeps the legacy lock name so older readers still see the provider as in use.
+    return lock_dir / ("lab-%s.lock" % name if index == 0 else "lab-%s.%d.lock" % (name, index))
+
+
+class Slots:
+    """Hold one of slot_count(name) concurrent slots for a provider; each slot drives its own tab."""
+
+    def __init__(self, name):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name): raise ValueError("invalid provider name for lock")
+        self.name = name
+        self.dir = lock_dir()
+        self.fd = None
+        self.index = None
+
+    def __enter__(self):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + 600
+        while True:
+            for index in range(slot_count(self.name)):
+                fd = open(slot_path(self.dir, self.name, index), "a+")
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fd.close()
+                    continue
+                self.fd, self.index = fd, index
+                return self
+            if time.monotonic() >= deadline:
+                raise MCPError("all %d provider slots busy for 600 seconds" % slot_count(self.name))
+            time.sleep(0.25)
+
+    def __exit__(self, *_):
+        if self.fd:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            self.fd.close()
+
+
+class MCP:
+    def __init__(self, command=None):
+        cmd = shlex.split(command or os.environ.get("LAB_ASK_MCP_CMD") or DEFAULT_CMD)
+        cmd[0] = str(Path(cmd[0]).expanduser())
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, bufsize=0
+        )
+        self.seq = 0
+        self.buffer = bytearray()
+        # Per-run names: runs sharing one BrowserMCP JS runtime must never see (or close) each other's tab.
+        suffix = uuid.uuid4().hex[:12]
+        self.tab_var = "__labAskTab_" + suffix
+        self.created_var = "__labAskCreated_" + suffix
+        self.handshake()
+
+    def handshake(self):
+        self.call("initialize", {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "lab-ask", "version": "1.0.0"}
+        })
+        self.notify("notifications/initialized")
+
+    def notify(self, method, params=None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None: msg["params"] = params
+        line = json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
+        try:
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+        except OSError as e:
+            raise MCPError("failed writing notification %s: %s" % (method, e))
+
+    def call(self, method, params=None, timeout=60.0):
+        self.seq += 1
+        call_id = self.seq
+        msg = {"jsonrpc": "2.0", "id": call_id, "method": method}
+        if params is not None: msg["params"] = params
+        payload = json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
+        try:
+            self.proc.stdin.write(payload)
+            self.proc.stdin.flush()
+        except OSError as e:
+            raise MCPError("failed to dispatch %s: %s" % (method, e))
+        deadline = time.monotonic() + timeout
+        while True:
+            idx = self.buffer.find(b"\n")
+            if idx != -1:
+                line = self.buffer[:idx].decode("utf-8", errors="replace").strip()
+                del self.buffer[:idx + 1]
+                if not line: continue
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if message.get("id") != call_id: continue
+                if "error" in message:
+                    err = message["error"]
+                    text = err.get("message") if isinstance(err, dict) else str(err)
+                    raise MCPError("MCP call %s failed: %s" % (method, text))
+                if "result" not in message: raise MCPError("MCP response missing result")
+                return message["result"]
+            remain = deadline - time.monotonic()
+            if remain <= 0: raise CallTimeout("MCP %s call exceeded 60 seconds" % method)
+            ready, _, _ = select.select([self.proc.stdout], [], [], remain)
+            if not ready: raise CallTimeout("MCP %s call exceeded 60 seconds" % method)
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk: raise MCPError("MCP server closed stdout (exit %s)" % self.proc.poll())
+            self.buffer.extend(chunk)
+            if len(self.buffer) > 80 * 1024 * 1024: raise MCPError("oversized MCP line")
+
+    def js(self, script):
+        script = script.replace("__labAskTab", self.tab_var).replace("__labAskCreated", self.created_var)
+        code = "JSON.stringify(await (async () => {\n" + script + "\n})())"
+        result = self.call("tools/call", {"name": "js", "arguments": {"code": code}})
+        if result.get("isError"): raise MCPError("js tool error: %s" % result.get("content"))
+        for item in result.get("content", []):
+            if item.get("type") != "text": continue
+            raw = item.get("text", "").strip()
+            # Some servers include log lines before the evaluated JSON value.
+            for candidate in (raw, *reversed(raw.splitlines())):
+                try:
+                    obj = json.loads(candidate)
+                    if isinstance(obj, dict) and "ok" in obj:
+                        if not obj.get("ok"):
+                            err = obj.get("error") or {}
+                            if not isinstance(err, dict): err = {"message": str(err)}
+                            raise MCPError("js error: %s: %s" % (err.get("code"), err.get("message")))
+                        obj = obj.get("value")
+                    for _ in range(2):
+                        if not isinstance(obj, str): break
+                        try:
+                            obj = json.loads(obj)
+                        except ValueError:
+                            break  # a plain string result, not nested JSON
+                    return obj
+                except (ValueError, TypeError):
+                    pass
+        raise MCPError("js tool did not return JSON text: %s" % str(result)[:300])
+
+    def page(self, expression, phase, arg=None):
+        src = expression.strip()
+        if not (src.startswith("(") or src.startswith("function") or src.startswith("async")):
+            src = "(arg) => (%s)" % src
+        call = "t.evaluate(%s)" % src if arg is None else "t.evaluate(%s, {arg: %s})" % (
+            src, json.dumps(arg, ensure_ascii=False))
+        code = ("/* LAB_%s */\n" % phase +
+                "const t = globalThis.__labAskTab;\n"
+                "const r = await " + call + ";\n"
+                "return r;")
+        value = self.js(code)
+        if isinstance(value, dict) and set(value) == {"value"}:
+            value = value["value"]
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except ValueError:
+                pass
+        return value
+
+    def close(self):
+        if self.proc.poll() is None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                self.proc.kill()
+                self.proc.wait()
+
+
+def page_fill(p, prompt):
+    return """async (arg) => {
+      const el = document.querySelector(%s);
+      if (!el) return {ok:false,missing:true,error:'composer not found'};
+      if (!(el.isContentEditable || el.matches('textarea,input')))
+        return {ok:false,error:'composer not editable'};
+      const replies = Array.from(document.querySelectorAll(%s));
+      const last = replies[replies.length - 1];
+      const baselineText = last ? last.innerText.trim() : '';
+      el.focus();
+      if (el.matches('textarea,input')) {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto,'value').set.call(el,arg.prompt);
+        el.dispatchEvent(new Event('input',{bubbles:true}));
+      } else {
+        const norm = (t) => (t || '').replace(/\\s+/g,' ').trim();
+        const want = norm(arg.prompt).length;
+        const held = () => norm(el.innerText).length;
+        const clear = () => { el.focus(); document.execCommand('selectAll',false,null); document.execCommand('delete',false,null); };
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        clear();
+        if (arg.chunked) return {ok:true,chunked:true,baselineCount:replies.length,baselineText};
+        try {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', arg.prompt);
+          el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));
+        } catch (e) {}
+        // Background tabs throttle timers, so the editor may apply the paste late: poll (<=1.2 s) before falling back.
+        let n = 0;
+        for (let k = 0; k < 4; k++) { await sleep(300); n = held(); if (n >= 0.9 * want) break; }
+        if (n < 0.9 * want) {
+          clear();
+          if (arg.prompt.indexOf('`') >= 0) {
+            // typing fires markdown input rules that eat backticks and break the exact-text check: paste again instead
+            try {
+              const dt2 = new DataTransfer();
+              dt2.setData('text/plain', arg.prompt);
+              el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt2,bubbles:true,cancelable:true}));
+            } catch (e) {}
+            for (let k = 0; k < 2; k++) { await sleep(300); n = held(); if (n >= 0.9 * want) break; }
+          } else {
+          const lines = arg.prompt.split('\\n');
+          for (let i = 0; i < lines.length; i++) {
+            if (i > 0 && !document.execCommand('insertParagraph',false,null)) {
+              const o = {key:'Enter',code:'Enter',keyCode:13,which:13,shiftKey:true,bubbles:true,cancelable:true};
+              el.dispatchEvent(new KeyboardEvent('keydown',o));
+              el.dispatchEvent(new KeyboardEvent('keyup',o));
+            }
+            if (lines[i]) document.execCommand('insertText',false,lines[i]);
+          }
+          await sleep(300);
+          n = held();
+          }
+        }
+        if (n < 0.9 * want) return {ok:false,truncated:true,held:n,total:want,error:'composer holds '+n+' of '+want+' chars; prompt not sent'};
+      }
+      return {ok:true,baselineCount:replies.length,baselineText};
+    }""" % (json.dumps(p["composer"]), json.dumps(p["reply"]))
+
+
+def page_type_chunk(p):
+    # Types one chunk of lines at the end of a contenteditable composer (each call stays well under 2 s).
+    return """(arg) => {
+      const el = document.querySelector(%s);
+      if (!el) return {ok:false,error:'composer missing during chunked fill'};
+      el.focus();
+      const sel = window.getSelection();
+      sel.selectAllChildren(el); sel.collapseToEnd();
+      const lines = arg.lines;
+      for (let i = 0; i < lines.length; i++) {
+        if (i > 0 || arg.lead) {
+          if (!document.execCommand('insertParagraph',false,null)) {
+            const o = {key:'Enter',code:'Enter',keyCode:13,which:13,shiftKey:true,bubbles:true,cancelable:true};
+            el.dispatchEvent(new KeyboardEvent('keydown',o));
+            el.dispatchEvent(new KeyboardEvent('keyup',o));
+          }
+        }
+        if (lines[i]) document.execCommand('insertText',false,lines[i]);
+      }
+      return {ok:true,held:(el.innerText||'').replace(/\\s+/g,' ').trim().length};
+    }""" % json.dumps(p["composer"])
+
+
+CHUNKED_FILL_CHARS = int(os.environ.get("LAB_CHUNKED_FILL_CHARS", "6000"))  # longer prompts are typed in chunks (paste turns them into attachments)
+CHUNK_CHARS = 1500
+EXIT_AMBIGUOUS_SEND = 8   # a journal for this job already exists: a send may have happened; never resend blindly
+
+
+def _journal_dir():
+    return Path(os.environ.get("LAB_JOURNAL_DIR") or "~/.claude/run/lab-journal").expanduser()
+
+
+def _fsync_dir(d):
+    fd = os.open(str(d), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def journal_begin(job_id):
+    """Write-ahead send intent. O_EXCL: raises FileExistsError if this job already reached the send step."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", job_id) or job_id in (".", ".."):
+        raise ValueError("invalid LAB_JOB_ID")
+    d = _journal_dir(); d.mkdir(parents=True, exist_ok=True)
+    path = d / (job_id + ".json")
+    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, json.dumps({"job": job_id, "state": "send_intent", "pid": os.getpid(), "t": time.time()}).encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_dir(d)
+    return path
+
+
+def journal_state(path, state, **extra):
+    if path is None:
+        return
+    tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
+    rec = {"job": path.stem, "state": state, "pid": os.getpid(), "t": time.time()}
+    rec.update(extra)
+    with open(tmp, "w") as f:
+        json.dump(rec, f)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(str(tmp), str(path))
+    _fsync_dir(path.parent)
+
+
+AUTO_JOURNAL_MAX_AGE = float(os.environ.get("LAB_AUTO_JOURNAL_MAX_AGE", str(6 * 3600)))
+
+
+def auto_job_id(out, provider, prompt):
+    """Journal key for direct (non lab-fan) runs: same output path + provider + prompt = same logical job."""
+    raw = "direct|%s|%s|%s" % (os.path.abspath(out) if out else "-", provider, hashlib.sha256(prompt.encode("utf-8")).hexdigest())
+    return "d-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def journal_peek(job_id):
+    try:
+        return json.loads((_journal_dir() / (job_id + ".json")).read_text())
+    except Exception:
+        return {}
+
+
+def journal_begin_auto(job_id):
+    """Like journal_begin, but a stale entry (older than the max age) or LAB_RESEND=1 lets the owner deliberately send again."""
+    try:
+        return journal_begin(job_id)
+    except FileExistsError:
+        path = _journal_dir() / (job_id + ".json")
+        try:
+            age = time.time() - path.stat().st_mtime
+        except FileNotFoundError:
+            age = AUTO_JOURNAL_MAX_AGE + 1
+        if os.environ.get("LAB_RESEND") == "1" or age > AUTO_JOURNAL_MAX_AGE:
+            journal_clear(path)
+            return journal_begin(job_id)  # a concurrent winner makes this raise FileExistsError to the caller
+        raise
+
+
+def finish_journal(path, auto):
+    """Reply fully read. lab-fan jobs keep the reply_complete record; direct runs leave nothing behind, so a later
+    deliberate re-run of the same prompt is not blocked."""
+    if auto:
+        journal_clear(path)
+    else:
+        journal_state(path, "reply_complete")
+
+
+def journal_clear(path):
+    """Only for failures proven to happen BEFORE the send click."""
+    if path is not None:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+SEND_WAIT_SECS = 60.0       # long prompts keep the send button disabled for a while
+SHORT_REPLY_CHARS = 600     # a short reply this early is usually a progress/preamble line
+SHORT_REPLY_MIN_SECS = float(os.environ.get("LAB_SHORT_REPLY_MIN_SECS", "240"))
+STALE_STOP_SECS = float(os.environ.get("LAB_STALE_STOP_SECS", "300"))  # unchanged long reply + stop shown this long = done
+KEEP_TAB = [False]
+DEBUG = bool(os.environ.get("LAB_DEBUG"))
+DEBUG_EVERY = float(os.environ.get("LAB_DEBUG_EVERY", "20"))
+SETTLE_SECS = {"chatgpt": float(os.environ.get("LAB_CHATGPT_SETTLE_SECS", "25"))}  # text unchanged this long = done (ChatGPT pauses mid-answer)
+SHORT_WAIT_PROVIDERS = set(os.environ.get("LAB_SHORT_WAIT_PROVIDERS", "chatgpt").split(","))  # providers that stream a thinking/progress line first
+
+
+def chunked_fill(mcp, p, prompt):
+    lines = prompt.split("\n")
+    batch, size, first = [], 0, True
+    held = 0
+    for line in lines + [None]:
+        if line is not None and (size + len(line) < CHUNK_CHARS or not batch):
+            batch.append(line); size += len(line) + 1
+            continue
+        r = mcp.page(page_type_chunk(p), "TYPE", {"lines": batch, "lead": not first})
+        if not (isinstance(r, dict) and r.get("ok")):
+            raise MCPError("chunked fill failed: %s" % r)
+        held = r.get("held", 0)
+        first = False
+        batch, size = ([line], len(line) + 1) if line is not None else ([], 0)
+    return held
+
+
+def page_send(p):
+    return """(arg) => {
+      const selector = %s, send = selector ? document.querySelector(selector) : null;
+      if (send) {
+        if (send.disabled) return {ok:false,error:'send button disabled'};
+        send.click(); return {ok:true,method:'click'};
+      }
+      const el = document.querySelector(%s);
+      if (!el) return {ok:false,error:'composer missing before Enter'};
+      el.focus();
+      el.dispatchEvent(new KeyboardEvent('keydown', {
+        key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true
+      }));
+      return {ok:true,method:'Enter'};
+    }""" % (json.dumps(p["send"]), json.dumps(p["composer"]))
+
+
+def page_poll(p):
+    return """(arg) => {
+      const stop = %s ? Array.from(document.querySelectorAll(%s)).find(b => b.getClientRects().length > 0 && getComputedStyle(b).visibility !== 'hidden') : null;
+      const replies = Array.from(document.querySelectorAll(%s));
+      const last = replies[replies.length - 1];
+      return {
+        hasStop: !!stop,
+        stopInfo: stop ? [stop.getAttribute('data-testid'), stop.getAttribute('aria-label'), !!stop.offsetParent, !!stop.closest(%s)] : null,
+        count: replies.length,
+        text: last ? (last.innerText || '').trim() : ''
+      };
+    }""" % (json.dumps(p["stop"]), json.dumps(p["stop"]), json.dumps(p["reply"]), json.dumps(p["reply"]))
+
+
+def page_media(p):
+    return """async (arg) => {
+      const replies = Array.from(document.querySelectorAll(%s));
+      const last = replies[replies.length - 1];
+      if (!last) return [];
+      const media = [];
+      const nodes = Array.from(last.querySelectorAll('img, video, audio'));
+      for (const el of nodes) {
+        const src = el.currentSrc || el.src || el.getAttribute('src');
+        if (!src || (!src.startsWith('blob:') && !src.startsWith('data:'))) continue;
+        try {
+          const res = await fetch(src);
+          const mime = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+          const buf = await res.arrayBuffer();
+          let binary = '';
+          const bytes = new Uint8Array(buf);
+          for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+          media.push({tag: el.tagName.toLowerCase(), mime: mime, b64: btoa(binary)});
+        } catch (_) {}
+      }
+      return media;
+    }""" % json.dumps(p["reply"])
+
+
+def page_verify_send(p, baseline_count, baseline_text):
+    return """(arg) => {
+      const replies = Array.from(document.querySelectorAll(%s));
+      const stop = %s ? Array.from(document.querySelectorAll(%s)).find(b => b.getClientRects().length > 0 && getComputedStyle(b).visibility !== 'hidden') : null;
+      const composer = document.querySelector(%s);
+      const text = composer ? (composer.innerText || composer.value || '').trim() : '';
+      const last = replies[replies.length - 1];
+      const curText = last ? last.innerText.trim() : '';
+      const advanced = replies.length > %d || (last && curText !== %s) || !!stop;
+      return {advanced, composerRemaining: text.length};
+    }""" % (json.dumps(p["reply"]), json.dumps(p["stop"]), json.dumps(p["stop"]),
+               json.dumps(p["composer"]), baseline_count, json.dumps(baseline_text))
+
+
+LABEL_RE = re.compile(r"^(mostrar razonamiento|show reasoning|show thinking|hide reasoning|thought for\b.*|thinking\.*|pensando\.*|reasoned for\b.*)$", re.I)
+
+
+CODE_LANGS = {"python", "bash", "shell", "sh", "zsh", "javascript", "typescript", "js", "ts", "jsx", "tsx", "json", "yaml", "toml",
+              "diff", "patch", "html", "css", "sql", "swift", "kotlin", "java", "go", "rust", "c", "cpp", "ruby", "php", "xml", "ini",
+              "dockerfile", "markdown", "text", "plaintext"}
+CODE_BUTTONS = {"run", "copy", "copy code", "edit", "edit code"}
+CODE_LANGS.add("plain text")
+
+
+def is_code_header_only(text):
+    # a reply that is only a code-block language label means the body had not rendered yet
+    return text.strip().lower() in CODE_LANGS
+
+
+def clean_reply(text):
+    # Keep the first line's leading spaces (indented code/diff context lines); only trailing space is trimmed.
+    lines = text.rstrip().split("\n")
+    while lines and (not lines[0].strip() or LABEL_RE.match(lines[0].strip())):
+        lines.pop(0)
+    # ChatGPT's code-block header ("Python" + "Run"/"Copy code") leaks into innerText: drop that exact pair only.
+    out, i = [], 0
+    while i < len(lines):
+        if i + 1 < len(lines) and lines[i].strip().lower() in CODE_LANGS and lines[i + 1].strip().lower() in CODE_BUTTONS:
+            i += 2
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out).rstrip()
+
+
+def resolve_media_ext(item):
+    ext = MIME_EXT.get(item.get("mime", ""))
+    if ext: return ext
+    tag = item.get("tag", "").lower()
+    return "png" if tag == "img" else ("mp4" if tag == "video" else ("mp3" if tag == "audio" else "bin"))
+
+
+def save_media(items, out_dir):
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    saved = 0
+    for idx, item in enumerate(items, start=1):
+        ext = resolve_media_ext(item)
+        data = base64.b64decode(item["b64"])
+        (out / ("media-%d.%s" % (idx, ext))).write_bytes(data)
+        saved += 1
+    return saved
+
+
+class ComposerMissing(Exception):
+    pass
+
+
+def claim(mcp, p, new_tab=False, url=None):
+    # Default: always a fresh agent-owned tab. Only claim an existing user tab on exact tab_hint tabId match.
+    host = urlparse(p["origin"]).hostname or ""
+    script = ("""
+      const hint = %s;
+      globalThis.__labAskCreated = false;
+      let claimed = null;
+      if (hint) {
+        const open = await browser.user.openTabs({query: %s, limit: 100});
+        const items = (open && open.items) ? open.items : [];
+        const hit = items.find(i => String(i.tabId) === String(hint));
+        if (hit) {
+          globalThis.__labAskTab = await browser.user.claimTab({tabId: hit.tabId});
+          claimed = hit.tabId;
+        }
+      }
+      if (claimed === null) {
+        globalThis.__labAskTab = await browser.tabs.new(%s);
+        globalThis.__labAskCreated = true;
+      }
+      const t = globalThis.__labAskTab;
+      let url = '';
+      try { const o = await t.observe(); url = (o && o.url) || ''; } catch (e) {}
+      return {created: globalThis.__labAskCreated, id: String(claimed !== null ? claimed : t.id), url: url};
+    """ % (json.dumps("" if new_tab else str(p["tab_hint"] or "")), json.dumps(host), json.dumps(url or p["origin"])))
+    res = mcp.js(script)
+    if not isinstance(res, dict) or "error" in res or "id" not in res:
+        raise MCPError("tab acquisition failed: %s" % (res.get("error") if isinstance(res, dict) else str(res)))
+    return res["id"], res.get("url") or p["origin"]
+
+
+def wait_composer(mcp, p, seconds=30.0, reload_on_load_limit=False):
+    expr = ("(arg) => ({found: !!document.querySelector(%s), blocked: location.pathname.startsWith('/sorry') || "
+            "/unusual traffic|not a robot|verify you are human/i.test((document.body && document.body.innerText || '').slice(0, 2000)), "
+            "loadLimit: /temporary limit is preventing this chat from loading/i.test(((document.querySelector('main') || document.body).innerText || '').slice(0, 1500))})"
+            % json.dumps(p["composer"]))
+    end = time.monotonic() + seconds
+    last_err = ""
+    reloads = 0
+    while True:
+        try:
+            r = mcp.page(expr, "COMPOSER")
+        except MCPError as e:
+            r = False
+            last_err = str(e)
+        if r is True or (isinstance(r, dict) and r.get("found") and not r.get("loadLimit")):
+            return
+        if isinstance(r, dict) and r.get("blocked"):
+            raise RateLimited("%s shows a bot-check page (rate limited)" % p["origin"])
+        if isinstance(r, dict) and r.get("loadLimit"):
+            if reload_on_load_limit and reloads < 5:
+                # per-conversation load throttle (seen right after creating a chat): back off, click Try again, look again
+                reloads += 1
+                time.sleep((6.0, 12.0, 20.0, 30.0, 40.0)[reloads - 1])
+                clicked = None
+                try:  # the error page has a "Try again" button; clicking it loads the chat (a plain reload does not)
+                    clicked = mcp.page("() => { const b = [...document.querySelectorAll('button')].find(x => /try again/i.test(x.innerText)); if (b) { b.click(); return true; } location.reload(); return false; }", "RETRY_LOAD")
+                except MCPError as e:
+                    clicked = "error: %s" % e
+                sys.stderr.write("load-limit retry %d: try-again clicked=%s\n" % (reloads, clicked))
+                end = max(end, time.monotonic() + 25.0)
+                time.sleep(2.5)
+                continue
+            # a per-conversation load throttle, not a provider-wide limit: fail this job only, no cooldown
+            raise MCPError("ChatGPT temporary load limit: this conversation would not load; retry later")
+        if time.monotonic() >= end:
+            raise ComposerMissing("composer not found on %s (logged out or selector drift)%s" % (
+                p["origin"], "; last error: " + last_err if last_err else ""))
+        time.sleep(1.0)
+
+
+def current_url(mcp):
+    try:
+        v = mcp.page("(arg) => location.href", "URL")
+        return v if isinstance(v, str) else ""
+    except Exception:
+        return ""
+
+
+def release(mcp, keep=False):
+    # Close tab if this run created it; release a claimed user tab otherwise.
+    # keep=True: the prompt was sent but no complete reply was read, so the tab may hold the only live copy of the answer.
+    try:
+        mcp.js("""
+          /* LAB_RELEASE */
+          const tab = globalThis.__labAskTab;
+          if (!tab) return true;
+          const keep = %s;
+          if (globalThis.__labAskCreated && !keep) { await tab.close(); }
+          else { await tab.release(); }
+          globalThis.__labAskTab = null;
+          return true;
+        """ % ("true" if keep else "false"))
+    except Exception:
+        pass
+
+
+def chatgpt_turn_module():
+    # Load the same read-only DOM snapshot and completion policy as the HTTP bridge.
+    import runpy
+    path = Path.home() / '.claude/tools/cliproxyapi/chatgpt-web-provider/src/chatgpt_web_provider/turn_state.py'
+    return runpy.run_path(str(path))
+
+
+AWAY_GRACE_SECS = float(os.environ.get("LAB_AWAY_GRACE_SECS", "120"))
+
+
+def wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker=None, on_bind=None):
+    deadline = time.monotonic() + args.timeout
+    params = {"before": before, "prompt": prompt, "diagnostic": DEBUG}
+    if marker:
+        params["marker"] = marker
+    bound = None
+    last, stable = None, 0
+    header_skips = 0
+    t_matched, t_diag = None, 0.0
+    away_since = None
+
+    def _raise_mcp_error(message):
+        # Print the last bound conversation so callers can continue it with --url instead of resending the prompt.
+        if bound is not None:
+            print(f"{tab_id} https://chatgpt.com/c/{bound}", file=sys.stderr, flush=True)
+        raise MCPError(message)
+
+    while time.monotonic() < deadline:
+        shot = mcp.page(turn["SNAPSHOT"], "POLL", params)
+        if not isinstance(shot, dict):
+            _raise_mcp_error("invalid ChatGPT turn snapshot")
+        if DEBUG:
+            details = {key: shot.get(key) for key in ('home', 'composer', 'userCount', 'assistantCount', 'matched', 'state', 'generating', 'completed')}
+            details.update(bound=bool(shot.get('id')), chars=len(shot.get('text') or ''), dom=shot.get('dom'), lengths=shot.get('matchLengths'))
+            sys.stderr.write('CHATGPT_TURN ' + json.dumps(details) + '\n')
+        if shot.get("paused"):
+            raise RateLimited("ChatGPT challenge while waiting for reply")
+        sid = shot.get("id") if isinstance(shot.get("id"), str) and shot.get("id") else None
+        if bound is not None:
+            if shot.get("matched") and sid:
+                if sid != bound:
+                    # The tab's /c/<id> URL changed but our prompt is the matched turn there: follow it, and say so.
+                    sys.stderr.write("conversation id changed %s -> %s while awaiting reply; rebinding (prompt matched)\n" % (bound, sid))
+                    bound = sid
+                    last, stable = None, 0
+                    if on_bind:
+                        on_bind(bound)
+                away_since = None
+            elif sid == bound:
+                away_since = None  # same conversation, turn not matched on this poll: keep waiting until the deadline
+            else:
+                # The tab left the bound conversation (URL id null or different) and our prompt is not matched there.
+                if away_since is None:
+                    away_since = time.monotonic()
+                    sys.stderr.write("tab left conversation %s (now %s) while awaiting reply; waiting up to %ds\n" % (bound, sid, AWAY_GRACE_SECS))
+                elif time.monotonic() - away_since >= AWAY_GRACE_SECS:
+                    _raise_mcp_error("ChatGPT conversation changed while awaiting reply")
+        if shot.get("matched") and sid:
+            if bound is None and on_bind:
+                on_bind(sid)
+            bound = sid
+            if t_matched is None:
+                t_matched = time.monotonic()
+        state = (shot.get("replyKey"), shot.get("text"), shot.get("state"), shot.get("mediaCount"), shot.get("mediaPending")) if shot.get("matched") and not shot.get("generating") else None
+        stable = stable + 1 if state and state == last else 0
+        last = state
+        # Evidence for hangs: a matched reply that never reaches the "complete" signal (e.g. a background tab that stops updating).
+        if t_matched is not None and time.monotonic() - t_matched > 90 and time.monotonic() - t_diag > 30:
+            t_diag = time.monotonic()
+            sys.stderr.write("waiting-for-complete: state=%s generating=%s completed=%s chars=%d stable=%d\n" % (
+                shot.get("state"), shot.get("generating"), shot.get("completed"), len(shot.get("text") or ""), stable))
+        # Fallback: matched, non-empty, not generating and unchanged for ~20 polls counts as done even without the explicit signal.
+        fallback_ready = bool(shot.get("matched") and shot.get("text") and not shot.get("generating") and not shot.get("paused")
+                              and not shot.get("mediaPending") and stable >= 20)
+        if turn["ready"](shot, stable, allow_media=True) or fallback_ready:
+            result = mcp.page(turn["SNAPSHOT"], "MEDIA", {**params, "media": True})
+            if not isinstance(result, dict) or result.get("id") != bound or result.get("replyKey") != shot.get("replyKey") or result.get("text") != shot.get("text") or not (turn["ready"](result, stable, allow_media=True) or fallback_ready):
+                continue
+            if not result.get("text") and not result.get("media"):
+                _raise_mcp_error("completed ChatGPT turn had no extractable text or media")
+            text = clean_reply(result["text"])
+            if is_code_header_only(text) and header_skips < 20:
+                header_skips += 1  # keep polling (bounded): the code body renders after its header
+                time.sleep(1.0)
+                continue
+            if ERROR_RE.search(text):
+                raise RateLimited("ChatGPT reported a usage limit or error")
+            if result.get("media"):
+                save_media(result["media"], args.out)
+            sys.stdout.write(text + "\n")
+            sys.stderr.write("%s https://chatgpt.com/c/%s\n" % (tab_id, bound))
+            return 0
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+    if bound is not None:
+        print("%s https://chatgpt.com/c/%s" % (tab_id, bound), file=sys.stderr, flush=True)
+    sys.stderr.write("timeout waiting for a verified ChatGPT reply; the prompt was sent, tab left open (LAB_CLOSE_ON_FAIL=1 closes it)\n")
+    return 3
+
+
+def execute_flow(args, p, prompt):
+    mcp = MCP()
+    tab_id, tab_url = None, None
+    sent = complete = auto = False
+    orig_prompt = prompt
+    try:
+        slot = getattr(args, "slot", 0) or 0
+        mcp.js("await browser.nameSession(%s); return true;" % json.dumps("lab-ask-%s-%d" % (p["name"], slot)))
+        # ChatGPT tasks never borrow a tab with a user's existing history.
+        turn = chatgpt_turn_module() if p["name"] == "chatgpt" else None
+        # ChatGPT renders backticks as code formatting and drops them, so the sent message never equals the prompt
+        # and the turn matcher times out (rc=3). A unique leading marker lets it bind the turn (turn_state.py `marker`).
+        marker = None
+        if turn is not None and "`" in prompt:
+            marker = "[lab-%s]" % uuid.uuid4().hex[:10]
+            prompt = marker + "\n" + prompt
+        cont_url = getattr(args, "url", None)
+        if cont_url:  # continue an existing ChatGPT conversation instead of a fresh chat
+            if p["name"] != "chatgpt" or not re.fullmatch(r"https://chatgpt\.com/c/[A-Za-z0-9-]+/?", cont_url):
+                raise MCPError("--url must be an https://chatgpt.com/c/<id> conversation URL with --provider chatgpt")
+        tab_id, tab_url = claim(mcp, p, new_tab=turn is not None or args.new_tab or slot > 0, url=cont_url)
+        wait_composer(mcp, p, seconds=30.0, reload_on_load_limit=bool(cont_url))
+        before = None
+        if turn:
+            before = mcp.page(turn["SNAPSHOT"], "FRESH_CHAT")
+            if cont_url:
+                if not isinstance(before, dict) or not before.get("id"):
+                    raise MCPError("ChatGPT did not load the requested conversation")
+                first_id = before.get("id")
+            elif not isinstance(before, dict) or not turn["fresh"](before):
+                raise MCPError("ChatGPT did not open a verified empty conversation")
+        # 1. Fill composer
+        t_fill_limit = time.monotonic() + 30.0
+        fill_res = None
+        chunked = len(prompt) > CHUNKED_FILL_CHARS or (turn is not None and '\n' in prompt.strip())
+        while time.monotonic() < t_fill_limit:
+            fill_res = mcp.page(page_fill(p, prompt), "FILL", {"prompt": "" if chunked else prompt, "chunked": chunked})
+            if isinstance(fill_res, dict) and fill_res.get("ok") and fill_res.get("chunked"):
+                want = len(re.sub(r"\s+", " ", prompt).strip())
+                held = chunked_fill(mcp, p, prompt)
+                if held < 0.9 * want:
+                    sys.stderr.write("composer holds %s of %s chars after chunked fill; prompt not sent\n" % (held, want))
+                    return 5
+                break
+            if isinstance(fill_res, dict) and fill_res.get("ok"):
+                break
+            if isinstance(fill_res, dict) and fill_res.get("truncated"):
+                sys.stderr.write("composer holds %s of %s chars; prompt not sent\n" % (fill_res.get("held"), fill_res.get("total")))
+                return 5
+            time.sleep(1.0)
+        if not (isinstance(fill_res, dict) and fill_res.get("ok")):
+            raise MCPError("composer preparation failed: %s" % fill_res)
+
+        # 2. Send prompt
+        if turn:
+            before = mcp.page(turn["SNAPSHOT"], "BEFORE_SEND")
+            if cont_url:
+                if not isinstance(before, dict) or before.get("id") != first_id:
+                    raise MCPError("ChatGPT left the requested conversation before send")
+            elif not isinstance(before, dict) or not turn["fresh"](before):
+                raise MCPError("ChatGPT left the empty conversation before send")
+            same = mcp.page(r'''(arg) => {
+                const candidate = document.querySelector(arg.selector);
+                const norm = s => (s || '').replace(/\s+/gu, ' ').trim();
+                const got = candidate ? norm(candidate.innerText) : null;
+                return {ok: !!candidate && got === norm(arg.prompt), found: !!candidate, gotLen: got === null ? -1 : got.length, wantLen: norm(arg.prompt).length, gotHead: got === null ? "" : got.slice(0, 80), url: location.href.slice(0, 60), visible: document.visibilityState}
+            }''', "VERIFY_COMPOSER", {"selector": p["composer"], "prompt": prompt})
+            if os.environ.get("LAB_ASK_FORCE_COMPOSER_MISMATCH") == "1":  # test hook: simulate a failed pre-send check
+                same = {"ok": False, "forced": True}
+            sys.stderr.write("composer-check: %s\n" % json.dumps(same, ensure_ascii=False)[:300])
+            if not (isinstance(same, dict) and same.get("ok") is True):
+                raise MCPError("ChatGPT composer did not contain exactly the requested prompt; not sent (%s)" % json.dumps(same, ensure_ascii=False)[:300])
+        jpath = None
+        if os.environ.get("LAB_JOB_ID") and os.getppid() == 1:
+            sys.stderr.write("parent lab-fan is gone (orphaned) before send; not sending (exit 10)\n")
+            return 10  # no journal written: the job stays retryable
+        job_key = os.environ.get("LAB_JOB_ID")
+        if not job_key and not os.environ.get("LAB_NO_AUTO_JOURNAL"):
+            job_key = auto_job_id(getattr(args, "out", None), p["name"], orig_prompt)
+            auto = True
+        if job_key:
+            try:
+                jpath = journal_begin_auto(job_key) if auto else journal_begin(job_key)
+            except FileExistsError:
+                prev = journal_peek(job_key)
+                hint = (" earlier conversation: %s;" % prev["url"]) if prev.get("url") else ""
+                sys.stderr.write("send journal exists for %s=%s: a send may already have happened;%s refusing to send (exit %d)%s\n"
+                                 % ("job" if auto else "LAB_JOB_ID", job_key, hint, EXIT_AMBIGUOUS_SEND,
+                                    "; deliberate re-send: LAB_RESEND=1" if auto else ""))
+                return EXIT_AMBIGUOUS_SEND
+        t_send_limit = time.monotonic() + SEND_WAIT_SECS
+        while True:
+            send_res = mcp.page(page_send(p), "SEND")
+            disabled = isinstance(send_res, dict) and send_res.get("error") == "send button disabled"
+            if not disabled or time.monotonic() >= t_send_limit:
+                break
+            time.sleep(1.0)
+        if not (isinstance(send_res, dict) and send_res.get("ok")):
+            journal_clear(jpath)  # page_send reports not-ok only before the click
+            raise MCPError("send dispatch failed: %s" % send_res)
+        journal_state(jpath, "sent_observed")
+        sent = True
+
+        if turn:
+            def _bound(cid):
+                journal_state(jpath, "sent_observed", url="https://chatgpt.com/c/%s" % cid)
+            rc_turn = wait_chatgpt_reply(mcp, args, turn, before, prompt, tab_id, tab_url, marker, on_bind=_bound)
+            if rc_turn == 0:
+                complete = True
+                finish_journal(jpath, auto)
+            return rc_turn
+
+        # 3. Confirm send progressed
+        t_v_limit = time.monotonic() + 15.0
+        while time.monotonic() < t_v_limit:
+            v = mcp.page(page_verify_send(p, fill_res.get("baselineCount", 0), fill_res.get("baselineText", "")), "VERIFY_SEND")
+            if isinstance(v, dict) and (v.get("advanced") or v.get("composerRemaining", 1) == 0):
+                break
+            time.sleep(0.5)
+
+        # 4. Poll until completion
+        t_sent = time.monotonic()
+        deadline = t_sent + args.timeout
+        prev_text = None
+        t_changed = time.monotonic()
+        stable_count = 0
+        final_text = ""
+        t_dbg = 0.0
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                partial = clean_reply(prev_text or "")
+                sys.stderr.write("timeout waiting for reply; prompt was sent, tab left open (LAB_CLOSE_ON_FAIL=1 closes it), reply partial: %s %s\n" % (tab_id, current_url(mcp) or tab_url))
+                if partial:
+                    sys.stdout.write("[PARTIAL: lab-ask timed out before the reply finished]\n" + partial + "\n")
+                return 3
+            poll = mcp.page(page_poll(p), "POLL")
+            if not isinstance(poll, dict):
+                raise MCPError("unexpected page polling response: %s" % poll)
+            has_stop = poll.get("hasStop", False)
+            cur_text = clean_reply(poll.get("text") or "")
+            if DEBUG and now - t_dbg >= DEBUG_EVERY:
+                t_dbg = now
+                sys.stderr.write("POLLDBG %s\n" % json.dumps({"t": round(now - t_sent), "stop": has_stop,
+                    "count": poll.get("count"), "len": len(cur_text), "stable": stable_count,
+                    "since_change": round(now - t_changed), "stopInfo": poll.get("stopInfo")}))
+                sys.stderr.flush()
+            if cur_text and cur_text.startswith(prompt.strip()[:200]):
+                cur_text = ""  # user bubble captured, not yet replied
+            early_short = p["name"] in SHORT_WAIT_PROVIDERS and len(cur_text) < SHORT_REPLY_CHARS and (time.monotonic() - t_sent) < SHORT_REPLY_MIN_SECS
+            if not has_stop and cur_text and early_short:
+                stable_count = 0  # likely a thinking/progress line ("I'll check ..."): keep waiting
+                if cur_text != prev_text:
+                    t_changed = time.monotonic()
+                prev_text = cur_text
+            elif not has_stop and cur_text:
+                settle = SETTLE_SECS.get(p["name"], 0.0)
+                if cur_text == prev_text:
+                    stable_count += 1
+                    if stable_count >= 2 and (time.monotonic() - t_changed) >= settle:
+                        final_text = cur_text
+                        break
+                else:
+                    stable_count = 1
+                    prev_text = cur_text
+                    t_changed = time.monotonic()
+            elif (has_stop and cur_text and len(cur_text) >= SHORT_REPLY_CHARS and cur_text == prev_text
+                  and (time.monotonic() - t_changed) >= STALE_STOP_SECS):
+                # A stop indicator that outlives a long, unchanged reply is stale UI, not generation.
+                sys.stderr.write("stop indicator stale for %ds with an unchanged %d-char reply; treating as done\n"
+                                 % (int(time.monotonic() - t_changed), len(cur_text)))
+                final_text = cur_text
+                break
+            else:
+                stable_count = 0
+                if cur_text and cur_text != prev_text:
+                    t_changed = time.monotonic()
+                prev_text = cur_text if cur_text else prev_text
+            sleep_for = min(3.0, max(0.2, deadline - time.monotonic()))
+            time.sleep(sleep_for)
+
+        complete = True  # reply read; the quality verdicts below do not need the tab
+        # 5. Harvest media
+        try:
+            media_items = mcp.page(page_media(p), "MEDIA")
+            if isinstance(media_items, list) and media_items:
+                save_media(media_items, args.out)
+        except Exception as e:
+            sys.stderr.write("warning: media extraction encountered error: %s\n" % e)
+
+        # 6. Validate reply quality
+        if ERROR_RE.search(final_text):
+            sys.stderr.write("provider reported error or limit\n")
+            set_cooldown(p["name"], "reply-limit")
+            return 4
+        if len(final_text) < 20 or re.fullmatch(r"^\s*#{1,6}\s+[^\n]+$", final_text):
+            sys.stderr.write("reply too short or is only a markdown heading\n")
+            return 5
+
+        sys.stdout.write(final_text + "\n")
+        sys.stderr.write("%s %s\n" % (tab_id, tab_url))
+        finish_journal(jpath, auto)
+        return 0
+    finally:
+        release(mcp, keep=sent and not complete and os.environ.get("LAB_CLOSE_ON_FAIL") != "1")
+        mcp.close()
+
+
+def run(args):
+    prompt = (sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")) if args.file else args.prompt
+    registry_path = os.environ.get("LAB_PROVIDERS") or DEFAULT_REGISTRY
+    try:
+        providers = registry(registry_path)
+    except Exception as e:
+        sys.stderr.write("invalid providers registry: %s\n" % e)
+        return 2
+
+    if args.provider not in providers:
+        sys.stderr.write("unknown provider '%s'\n" % args.provider)
+        return 2
+    provider = providers[args.provider]
+
+    try:
+        guard(prompt, provider, args.code)
+    except PermissionError as e:
+        sys.stderr.write("egress guard: %s\n" % e)
+        return 6
+
+    until = cooldown_until(provider["name"])
+    if until > time.time() and not os.environ.get("LAB_IGNORE_COOLDOWN"):
+        sys.stderr.write("provider %s cooling down until %s (rate limited); use another provider\n"
+                         % (provider["name"], time.strftime("%H:%M", time.localtime(until))))
+        return 4
+
+    try:
+        with Slots(provider["name"]) as slot:
+            args.slot = slot.index
+            return execute_flow(args, provider, prompt)
+    except ComposerMissing as e:
+        sys.stderr.write("%s\n" % e)
+        return 2
+    except RateLimited as e:
+        set_cooldown(provider["name"], "captcha")
+        sys.stderr.write("rate limited: %s; %s cooling down for %ds\n" % (e, provider["name"], COOLDOWN_SECS))
+        return 4
+    except MCPError as e:
+        sys.stderr.write("lock/mcp failure: %s\n" % e)
+        return 2
+    except CallTimeout as e:
+        sys.stderr.write("timeout: %s\n" % e)
+        return 3
+    except Exception as e:
+        sys.stderr.write("failure: %s\n" % e)
+        return 2
+
+
+def selftest():
+    mock_server_code = """import json, sys, os
+CLOSE_MARK = os.environ.get("LAB_MOCK_CLOSE_MARK", "/dev/null")
+def reply(obj):
+    sys.stdout.write(json.dumps(obj) + '\\n')
+    sys.stdout.flush()
+
+def env(text):
+    if os.environ.get("LAB_MOCK_FAIL"):
+        return json.dumps({'ok':False,'error':{'code':'EVAL','message':'boom','hint':'x'}})
+    return json.dumps({'ok':True,'value':text})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    if 'id' not in msg: continue
+    mid = msg['id']
+    m = msg.get('method')
+    if m == 'initialize':
+        reply({'jsonrpc':'2.0','id':mid,'result':{'capabilities':{}}})
+    elif m == 'tools/call':
+        name = msg['params'].get('name')
+        args = msg['params'].get('arguments', {})
+        code = args.get('code', '')
+        if 'nameSession' in code:
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(True))}]}})
+        elif 'LAB_COMPOSER' in code:
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(json.dumps(True)))}]}})
+        elif 'LAB_RELEASE' in code:
+            open(CLOSE_MARK, 'w').write('closed')
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(True))}]}})
+        elif 'tabs.new' in code:
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps({'created':True,'id':'mock-tab-1','url':'https://mock.local/'}))}]}})
+        elif 'LAB_FILL' in code:
+            if os.environ.get("LAB_MOCK_SHORT"):
+                fv = {'ok':False,'truncated':True,'held':12,'total':100,'error':'short'}
+            else:
+                fv = {'ok':True,'baselineCount':0,'baselineText':''}
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(json.dumps(fv)))}]}})
+        elif 'LAB_SEND' in code:
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(json.dumps({'ok':True})))}]}})
+        elif 'LAB_VERIFY_SEND' in code:
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(json.dumps({'advanced':True})))}]}})
+        elif 'LAB_POLL' in code:
+            val = {'hasStop':False,'count':1,'text':'MOCK REPLY OK long enough text that satisfies length requirements'}
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(json.dumps(val)))}]}})
+        elif 'LAB_MEDIA' in code:
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(json.dumps([])))}]}})
+        elif '__labAskCreated' in code and 'close_tab' in code:
+            open(CLOSE_MARK, 'w').write('closed')
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(True))}]}})
+        else:
+            reply({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':env(json.dumps(True))}]}})
+    else:
+        reply({'jsonrpc':'2.0','id':mid,'result':{}})
+"""
+    toon_content = (
+        'providers[2]{name,origin,tab_hint,allow_code,composer,send,stop,reply}:\n'
+        '  "ok","https://ok.local","","true","#c","#s","#stop","#r"\n'
+        '  "nocode","https://nocode.local","","false","#c","#s","#stop","#r"\n'
+    )
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        mock_py = tdp / "mock_mcp.py"
+        mock_py.write_text(mock_server_code, encoding="utf-8")
+        toon = tdp / "providers.toon"
+        toon.write_text(toon_content, encoding="utf-8")
+        env = dict(os.environ,
+                   LAB_ASK_MCP_CMD="%s %s" % (sys.executable, mock_py),
+                   LAB_PROVIDERS=str(toon),
+                   LAB_MOCK_CLOSE_MARK=str(tdp / "closed.mark"))
+
+        cmd_base = [sys.executable, str(Path(__file__).resolve()), "--timeout", "10"]
+
+        # Case 1: ok provider -> exit 0 and stdout contains MOCK REPLY
+        p1 = subprocess.run(cmd_base + ["--provider", "ok", "hello world prompt here", "--new-tab"],
+                            env=env, capture_output=True, text=True)
+        if p1.returncode != 0 or "MOCK REPLY" not in p1.stdout:
+            sys.stderr.write("FAIL: case 1 ok provider (rc=%d, out=%r, err=%r)\n" %
+                             (p1.returncode, p1.stdout, p1.stderr))
+            print("SELFTEST FAILED")
+            return 1
+
+        if not (tdp / "closed.mark").exists():
+            sys.stderr.write("FAIL: case 1 created tab was not closed\n")
+            print("SELFTEST FAILED")
+            return 1
+
+        # Case 2: nocode + --code -> exit 6
+        p2 = subprocess.run(cmd_base + ["--provider", "nocode", "--code", "hello", "--new-tab"],
+                            env=env, capture_output=True, text=True)
+        if p2.returncode != 6:
+            sys.stderr.write("FAIL: case 2 nocode + --code (rc=%d expected 6, err=%r)\n" %
+                             (p2.returncode, p2.stderr))
+            print("SELFTEST FAILED")
+            return 1
+
+        # Case 3: secret pattern -> exit 6
+        p3 = subprocess.run(cmd_base + ["--provider", "ok", "my token is AKIA" "ABCDEFGHIJKLMNOP", "--new-tab"],
+                            env=env, capture_output=True, text=True)
+        if p3.returncode != 6:
+            sys.stderr.write("FAIL: case 3 secret guard (rc=%d expected 6, err=%r)\n" %
+                             (p3.returncode, p3.stderr))
+            print("SELFTEST FAILED")
+            return 1
+
+        # Case 4: js envelope ok:false -> exit 2
+        p4 = subprocess.run(cmd_base + ["--provider", "ok", "hello world prompt here", "--new-tab"],
+                            env=dict(env, LAB_MOCK_FAIL="1"), capture_output=True, text=True)
+        if p4.returncode != 2:
+            sys.stderr.write("FAIL: case 4 ok:false envelope (rc=%d expected 2, err=%r)\n" %
+                             (p4.returncode, p4.stderr))
+            print("SELFTEST FAILED")
+            return 1
+
+        # Case 5: composer stays short -> exit 5, prompt not sent
+        p5 = subprocess.run(cmd_base + ["--provider", "ok", "hello world prompt here", "--new-tab"],
+                            env=dict(env, LAB_MOCK_SHORT="1"), capture_output=True, text=True)
+        if p5.returncode != 5 or "composer holds 12 of 100 chars; prompt not sent" not in p5.stderr:
+            sys.stderr.write("FAIL: case 5 short composer (rc=%d expected 5, err=%r)\n" %
+                             (p5.returncode, p5.stderr))
+            print("SELFTEST FAILED")
+            return 1
+
+        # Case 6: bearer token -> exit 6
+        p6 = subprocess.run(cmd_base + ["--provider", "ok", "Authorization: Bear" "er abcdefghijklmnopqrstuvwxyz0123", "--new-tab"],
+                            env=env, capture_output=True, text=True)
+        if p6.returncode != 6:
+            sys.stderr.write("FAIL: case 6 bearer guard (rc=%d expected 6)\n" % p6.returncode)
+            print("SELFTEST FAILED")
+            return 1
+
+        # Case 7: provider in cooldown -> exit 4 without touching the browser
+        locks = tdp / "locks"; locks.mkdir()
+        (locks / "lab-ok.cooldown").write_text("%d captcha\n" % (time.time() + 600))
+        p7 = subprocess.run(cmd_base + ["--provider", "ok", "hello world prompt here", "--new-tab"],
+                            env=dict(env, LAB_LOCK_DIR=str(locks)), capture_output=True, text=True)
+        if p7.returncode != 4 or "cooling down" not in p7.stderr:
+            sys.stderr.write("FAIL: case 7 cooldown (rc=%d expected 4, err=%r)\n" % (p7.returncode, p7.stderr))
+            print("SELFTEST FAILED")
+            return 1
+
+    assert clean_reply("Python\nRun\ndef f(x):\n    return 1\n") == "def f(x):\n    return 1", "code header not stripped"
+    assert clean_reply("  indented first\n    second\n") == "  indented first\n    second", "first-line indent lost"
+    assert clean_reply("Python is great\nRun fast\n") == "Python is great\nRun fast", "prose wrongly stripped"
+    assert clean_reply("Intro\nBash\nCopy code\nls -l\n") == "Intro\nls -l", "inner code header not stripped"
+    print("SELFTEST PASS")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Send prompt to browser tab over BrowserMCP stdio.")
+    parser.add_argument("--provider")
+    parser.add_argument("--file")
+    parser.add_argument("--timeout", type=float, default=900)
+    parser.add_argument("--out", default="./lab-out")
+    parser.add_argument("--new-tab", action="store_true")
+    parser.add_argument("--url", help="continue this https://chatgpt.com/c/<id> conversation (chatgpt only)")
+    parser.add_argument("--code", action="store_true")
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("prompt", nargs="?")
+    args = parser.parse_args()
+    if args.selftest: return selftest()
+    if not args.provider or (args.file is None) == (args.prompt is None):
+        parser.error("--provider and exactly one of --file or PROMPT are required")
+    if args.timeout <= 0: parser.error("--timeout must be positive")
+    return run(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(2)

@@ -1,0 +1,66 @@
+name: Qualify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify-ubuntu:
+    name: Qualify (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run offline tests
+        run: |
+          if [ -x "tests/v3.2/run-offline.sh" ]; then
+            bash tests/v3.2/run-offline.sh
+          else
+            for test in tests/v3.1/*.sh; do
+              [ -x "$test" ] && bash "$test"
+            done
+          fi
+
+      - name: shellcheck on tracked shell scripts
+        run: |
+          git ls-files 'tests/*.sh' 'scripts/secret-scan.sh' 'run/*.sh' 'skills/goldfish/review.sh' | xargs -r shellcheck -S warning
+
+      - name: Python syntax check on tracked .py files
+        run: |
+          git ls-files '*.py' | xargs -r python3 -I -m py_compile
+
+  qualify-macos:
+    name: Qualify (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run offline tests
+        run: |
+          if [ -x "tests/v3.2/run-offline.sh" ]; then
+            bash tests/v3.2/run-offline.sh
+          else
+            for test in tests/v3.1/*.sh; do
+              [ -x "$test" ] && bash "$test"
+            done
+          fi
+
+      - name: Install shellcheck
+        run: brew install shellcheck
+
+      - name: shellcheck on tracked shell scripts
+        run: |
+          git ls-files 'tests/*.sh' 'scripts/secret-scan.sh' 'run/*.sh' 'skills/goldfish/review.sh' | xargs -r shellcheck -S warning
+
+      - name: Python syntax check on tracked .py files
+        run: |
+          git ls-files '*.py' | xargs -r python3 -I -m py_compile

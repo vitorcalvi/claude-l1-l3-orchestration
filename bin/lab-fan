@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""lab-fan: run many lab-ask jobs at the same time, each in its own fresh BrowserMCP tab.
+
+Usage:
+  lab-fan -o OUT JOB...                          JOB = [ID=]PROVIDER:BRIEF_FILE
+  lab-fan -o OUT --spread chatgpt,qwen BRIEF... briefs spread over providers weighted by slot capacity
+  lab-fan -o OUT --each chatgpt,qwen BRIEF...   send every brief to every provider (ensemble/critique)
+Options:
+  --max N        jobs in flight at once over all providers (default $LAB_FAN_MAX or 16)
+  --timeout SEC  per-job reply timeout (default 1200)
+  --code         mark prompts as code (lab-ask refuses providers not approved for code)
+  --stagger SEC  minimum gap between any two tab launches (default 0.4)
+Per provider, at most `lab-route` slot_count(provider) jobs run at once (chatgpt 8, others 2;
+override with $LAB_SLOTS_<PROVIDER>).
+With --spread, a job that fails with rc=4 (rate limit / CAPTCHA / cooldown) is retried once on the next
+listed provider that is not cooling down.
+Output: OUT/<id>.md (reply), OUT/<id>.err (lab-ask stderr), OUT/<id>/ (media), OUT/status.jsonl.
+Prints one line per finished job and a SUMMARY line. Exit 0 only if every job exited 0.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import hashlib
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+LAB_ASK = os.environ.get("LAB_FAN_ASK") or str(BIN / "lab-ask")
+CHILDREN = set()  # live lab-ask processes; terminated on SIGTERM/SIGINT so a stopped lab-fan leaves no orphans
+
+
+def _stop_children(signum, _frame):
+    for c in list(CHILDREN):
+        try:
+            c.terminate()
+        except OSError:
+            pass
+    os._exit(128 + signum)  # journals already written keep any in-flight job from being re-sent
+PROVIDER_GAP = {}
+
+
+def _load_route():
+    loader = importlib.machinery.SourceFileLoader("lab_route", str(BIN / "lab-route"))
+    spec = importlib.util.spec_from_loader("lab_route", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+ROUTE = _load_route()
+
+
+def lock_dir():
+    return Path(os.environ.get("LAB_LOCK_DIR") or "~/.claude/locks").expanduser()
+
+
+def parse_jobs(args):
+    jobs = []
+    providers = [p.strip() for p in (args.spread or args.each or "").split(",") if p.strip()]
+    if (args.spread or args.each) and not providers: raise SystemExit("lab-fan: empty provider list")
+    if args.each and len(set(providers)) != len(providers): raise SystemExit("lab-fan: duplicate provider in --each would submit the same prompt twice")
+    load = {x: 0 for x in providers}
+    if providers:
+        for i, brief in enumerate(args.jobs):
+            if args.spread:
+                # capacity-weighted: next job goes to the provider with the lowest load / slot ratio (ties: list order)
+                prov = min(providers, key=lambda x: (load[x] / ROUTE.slot_count(x), providers.index(x)))
+                load[prov] += 1
+                jobs.append((None, prov, brief))
+            else:
+                for prov in providers:
+                    jobs.append((None, prov, brief))
+    else:
+        for spec in args.jobs:
+            m = re.fullmatch(r"(?:([A-Za-z0-9_.-]+)=)?([A-Za-z0-9_.-]+):(.+)", spec)
+            if not m: raise SystemExit("lab-fan: bad JOB %r (want [ID=]PROVIDER:BRIEF_FILE)" % spec)
+            jobs.append(m.groups())
+    out, seen = [], set()
+    for n, (jid, prov, brief) in enumerate(jobs, 1):
+        if not Path(brief).is_file(): raise SystemExit("lab-fan: brief not found: %s" % brief)
+        jid = jid or "%02d-%s-%s" % (n, prov, re.sub(r"[^A-Za-z0-9_.-]", "_", Path(brief).stem)[:40])
+        if jid in seen: raise SystemExit("lab-fan: duplicate job id %s" % jid)
+        seen.add(jid)
+        out.append({"id": jid, "provider": prov, "brief": str(Path(brief).resolve())})
+    if not out: raise SystemExit("lab-fan: no jobs")
+    return out, (providers if args.spread else [])
+
+
+def main():
+    signal.signal(signal.SIGTERM, _stop_children); signal.signal(signal.SIGINT, _stop_children)
+    ap = argparse.ArgumentParser(prog="lab-fan", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-o", "--out")
+    ap.add_argument("--spread")
+    ap.add_argument("--each")
+    ap.add_argument("--max", type=int, default=int(os.environ.get("LAB_FAN_MAX", "16")))
+    ap.add_argument("--timeout", type=float, default=1200)
+    ap.add_argument("--stagger", type=float, default=0.4)
+    ap.add_argument("--code", action="store_true")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("jobs", nargs="*")
+    args = ap.parse_args()
+    if args.selftest: return selftest()
+    if not args.out: ap.error("-o OUT is required")
+    if args.spread and args.each: ap.error("use only one of --spread / --each")
+    if args.max < 1: ap.error("--max must be >= 1")
+    jobs, fallback = parse_jobs(args)
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+
+    total = threading.Semaphore(args.max)
+    per_prov, sem_lock = {}, threading.Lock()
+    launch_lock, last_any, last_prov = threading.Lock(), [0.0], {}
+    status_lock = threading.Lock()
+    t0 = time.monotonic()
+
+    def prov_sem(prov):
+        with sem_lock:
+            if prov not in per_prov: per_prov[prov] = threading.Semaphore(ROUTE.slot_count(prov))
+            return per_prov[prov]
+
+    def attempt(job, prov, suffix):
+        with prov_sem(prov), total:
+            with launch_lock:  # pace tab opens: Chrome bursts and Google bot checks
+                ready = max(last_any[0] + args.stagger, last_prov.get(prov, 0.0) + PROVIDER_GAP.get(prov, 0.0))
+                if ready > time.monotonic(): time.sleep(ready - time.monotonic())
+                last_any[0] = last_prov[prov] = time.monotonic()
+            start = time.monotonic()
+            cmd = [LAB_ASK, "--provider", prov, "--file", job["brief"], "--out", str(out / job["id"]),
+                   "--timeout", str(args.timeout), "--new-tab"] + (["--code"] if args.code else [])
+            reply = out / (job["id"] + (suffix + ".md" if suffix else ".md"))
+            errf = out / (job["id"] + suffix + ".err")
+            if reply.exists() and reply.stat().st_size > 0:
+                # re-run into an existing out dir: never truncate a completed reply (a crashed earlier run may have finished it)
+                reply = out / (job["id"] + suffix + ".rerun.md"); errf = out / (job["id"] + suffix + ".rerun.err")
+            with open(reply, "w") as so, open(errf, "w") as se:
+                # Stable per run dir + job + provider (not attempt): a re-run after a crash must not resend a prompt whose send may have happened.
+                jid = hashlib.sha256(("%s|%s|%s" % (out.resolve(), job["id"], prov)).encode()).hexdigest()[:32]
+                child = subprocess.Popen(cmd, stdout=so, stderr=se, env=dict(os.environ, LAB_JOB_ID=jid))
+                CHILDREN.add(child)
+                try:
+                    rc = child.wait()
+                finally:
+                    CHILDREN.discard(child)
+            return rc, start, reply
+
+    def run(job):
+        rc, start, reply = attempt(job, job["provider"], "")
+        tried = [job["provider"]]
+        if rc == 2 and "not sent" in (out / (job["id"] + ".err")).read_text(errors="replace"):
+            # nothing was sent (composer check failed), so one retry on the same provider cannot duplicate a prompt
+            rc, _, retry_reply = attempt(job, job["provider"], ".retry1")
+            if rc == 0:
+                reply = out / (job["id"] + ".md")
+                reply.write_bytes(retry_reply.read_bytes())
+        if rc == 4 and fallback:
+            for prov in fallback[fallback.index(job["provider"]) + 1:] + fallback[:fallback.index(job["provider"])]:
+                if prov in tried or ROUTE.cooling(lock_dir(), prov): continue
+                rc, _, retry_reply = attempt(job, prov, ".retry-" + prov)
+                tried.append(prov)
+                if rc == 0:
+                    # successful retry: the retry reply becomes <id>.md
+                    reply = out / (job["id"] + ".md")
+                    reply.write_bytes(retry_reply.read_bytes())
+                break
+        rec = dict(job, provider=tried[-1], tried=tried, rc=rc, start=round(start - t0, 2),
+                   secs=round(time.monotonic() - start, 1), bytes=reply.stat().st_size)
+        with status_lock, open(out / "status.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        return rec
+
+    print("lab-fan: %d jobs, max %d in flight, out=%s" % (len(jobs), args.max, out), flush=True)
+    results = []
+    # One thread per job: jobs waiting on a provider's slots must not block other providers' jobs.
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        for fut in as_completed([pool.submit(run, j) for j in jobs]):
+            r = fut.result()
+            results.append(r)
+            print("%s %-28s %-16s rc=%d %6.1fs %7dB" % ("OK  " if r["rc"] == 0 else "FAIL", r["id"], "->".join(r["tried"]),
+                  r["rc"], r["secs"], r["bytes"]), flush=True)
+    failed = [r for r in results if r["rc"] != 0]
+    print("SUMMARY jobs=%d ok=%d failed=%d wall=%.1fs sum_job_secs=%.1fs" % (
+        len(results), len(results) - len(failed), len(failed), time.monotonic() - t0,
+        sum(r["secs"] for r in results)), flush=True)
+    return 1 if failed else 0
+
+
+def selftest():
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        fake = tdp / "fake-ask"
+        fake.write_text("#!/bin/sh\n"
+                        "while [ $# -gt 0 ]; do case $1 in --provider) P=$2; shift 2;; --file) F=$2; shift 2;; *) shift;; esac; done\n"
+                        "sleep 1\ncase $P in flaky) [ -f \"$0.flaky\" ] || { touch \"$0.flaky\"; echo \"composer mismatch; not sent\" >&2; exit 2; };; bad) echo boom >&2; exit 2;; limited) echo captcha >&2; exit 4;; esac\n"
+                        "echo \"reply from $P for $(cat \"$F\")\"\n")
+        fake.chmod(0o755)
+        briefs = []
+        for i in range(6):
+            b = tdp / ("b%d.md" % i); b.write_text("brief %d" % i); briefs.append(str(b))
+        locks = tdp / "locks"; locks.mkdir()
+        env = dict(os.environ, LAB_FAN_ASK=str(fake), LAB_LOCK_DIR=str(locks), LAB_SLOTS_SLOWP="1")
+        base = [sys.executable, __file__, "--stagger", "0"]
+
+        def go(name, *a):
+            t = time.monotonic()
+            p = subprocess.run(base + ["-o", str(tdp / name)] + list(a), env=env, capture_output=True, text=True)
+            st = tdp / name / "status.jsonl"
+            return p, time.monotonic() - t, [json.loads(l) for l in st.read_text().splitlines()] if st.exists() else []
+
+        p1, wall, rs = go("o1", "--spread", "chatgpt,alt", *briefs)
+        assert p1.returncode == 0 and sorted(r["provider"] for r in rs) == ["alt"] + ["chatgpt"] * 5, p1
+        assert wall < 3.5, "jobs did not run in parallel: %.1fs" % wall
+        assert "reply from alt for brief 1" in (tdp / "o1" / "02-alt-b1.md").read_text()
+        p2, _, rs = go("o2", "--each", "chatgpt,alt,qwen", briefs[0])
+        assert p2.returncode == 0 and len(rs) == 3, p2
+        p3, _, _ = go("o3", "a=chatgpt:" + briefs[0], "b=bad:" + briefs[1])
+        assert p3.returncode == 1 and "failed=1" in p3.stdout, p3
+        p4, w4, _ = go("o4", "--max", "2", "--spread", "chatgpt", *briefs[:4])
+        assert p4.returncode == 0 and w4 >= 2.0, "--max not honored"
+        p5, w5, _ = go("o5", "--spread", "slowp", *briefs[:3])
+        assert p5.returncode == 0 and w5 >= 3.0, "per-provider slots not honored (%.1fs)" % w5
+        p6, _, rs = go("o6", "--spread", "limited,chatgpt", *briefs[:2])
+        assert p6.returncode == 0 and any(r["tried"] == ["limited", "chatgpt"] for r in rs), p6.stdout
+        p8, _, rs = go("o8", "--spread", "flaky", briefs[0])
+        assert p8.returncode == 0 and rs[0]["rc"] == 0, "not-sent retry failed: " + p8.stdout
+        (locks / "lab-chatgpt.cooldown").write_text("%d captcha\n" % (time.time() + 600))
+        p7, _, rs = go("o7", "--spread", "limited,chatgpt", briefs[0])
+        assert p7.returncode == 1 and rs[0]["tried"] == ["limited"], "retried onto a cooling provider"
+    print("SELFTEST PASS (6 jobs parallel in %.1fs)" % wall)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

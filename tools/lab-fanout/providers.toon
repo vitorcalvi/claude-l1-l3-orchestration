@@ -1,0 +1,9 @@
+providers[3]{name,origin,tab_hint,allow_code,composer,send,stop,reply}:
+chatgpt,https://chatgpt.com/,,true,div.ProseMirror[contenteditable=true],"button[data-testid=""send-button""], button[aria-label=""Send""]","button[data-testid=""stop-button""], button[aria-label*=""Stop""], button[aria-label*=""Parar""]","[data-response-body]"
+qwen,https://chat.qwen.ai/,,false,textarea.message-input-textarea,"button[aria-label=""Send""]","button[aria-label*=""Stop""]",div.response-message-content
+grok,https://grok.com/,,false,"div[contenteditable=true][aria-label=""Message Grok""]","button[data-testid=""chat-submit""]","button[aria-label*=""Stop""]","div.message-bubble:not([data-testid=""user-message""])"
+
+caps[3]{name,code_1shot,code_multistep,interactive_dashboard,ts_strict,dst_algo,image,image_edit,video_t2v,video_i2v,audio,strict_json,negative_constraints,web_citations,data_analysis,long_context,false_premise,ptbr_sales,vision_upload}:
+chatgpt,PASS,PASS,PASS,PASS,THINKING,PASS,PASS,PASS,PASS,PASS,PASS,PARTIAL,PASS,PASS,PASS,THINKING,PASS,BLOCKED
+qwen,PASS,PASS,PASS,PASS,PASS,PASS,QUEUED,PASS,QUEUED,QUEUED,PASS,QUEUED,PASS,PASS,PASS,QUEUED,QUEUED,BLOCKED
+grok,PASS,PASS,PASS,PARTIAL,PASS,PASS,ERROR,PLAN_GATED,NA,PASS,PASS,PASS,PASS,PASS,PASS,PASS,PASS,BLOCKED

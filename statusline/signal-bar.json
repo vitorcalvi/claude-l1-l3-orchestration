@@ -12,7 +12,7 @@
   "max_chars": 120,
   "llm": {
     "enable": true,
-    "base_url": "http://zeroclaw-host:4000/v1",
+    "base_url": "http://worker-host:4000/v1",
     "model": "fast",
     "timeout_s": 8,
     "max_calls": 5,

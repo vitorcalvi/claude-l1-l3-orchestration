@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Read-only Claude Code transcript token usage report."""
+
+import argparse
+import json
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+METRICS = ("input", "output", "cache_read", "cache_create")
+USAGE_KEYS = {
+    "input": "input_tokens",
+    "output": "output_tokens",
+    "cache_read": "cache_read_input_tokens",
+    "cache_create": "cache_creation_input_tokens",
+}
+
+
+def parse_date(value):
+    relative = re.fullmatch(r"(\d+)([dh])", value)
+    if relative:
+        amount = int(relative.group(1))
+        delta = timedelta(days=amount) if relative.group(2) == "d" else timedelta(hours=amount)
+        return datetime.now(timezone.utc) - delta
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("--since requires an ISO date, Nd or Nh") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def empty_counts():
+    return {field: 0 for field in METRICS}
+
+
+def accumulate(target, values):
+    for field in METRICS:
+        target[field] += values[field]
+
+
+def read_transcript(path, since, accept):
+    """Emit deduplicated assistant messages; return (first context, skipped)."""
+    seen = set()
+    first_context = None
+    skipped = 0
+    with path.open("r", encoding="utf-8", errors="replace") as source:
+        for line_number, line in enumerate(source, 1):
+            try:
+                item = json.loads(line)
+            except ValueError:
+                skipped += 1
+                continue
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            if item.get("type") != "assistant":
+                continue
+            try:
+                message = item["message"]
+                usage = message["usage"]
+                model = message["model"]
+                if not isinstance(message, dict) or not isinstance(usage, dict):
+                    raise ValueError("invalid assistant payload")
+                if not isinstance(model, str) or not model:
+                    raise ValueError("invalid model")
+                if "input_tokens" not in usage or "output_tokens" not in usage:
+                    raise ValueError("missing usage")
+                values = {field: usage.get(key, 0) for field, key in USAGE_KEYS.items()}
+                if any(type(value) is not int or value < 0 for value in values.values()):
+                    raise ValueError("invalid usage")
+                stamp = item["timestamp"]
+                if not isinstance(stamp, str):
+                    raise ValueError("invalid timestamp")
+                timestamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+            except (KeyError, ValueError, TypeError, AttributeError):
+                skipped += 1
+                continue
+            message_id = message.get("id")
+            request_id = item.get("requestId")
+            if isinstance(message_id, str) and message_id:
+                identity = ("message", message_id)
+            elif isinstance(request_id, str) and request_id:
+                identity = ("request", request_id)
+            else:
+                identity = ("line", line_number)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if first_context is None:
+                first_context = values["input"] + values["cache_read"] + values["cache_create"]
+            if since is None or timestamp >= since:
+                accept(model, values)
+    return first_context or 0, skipped
+
+
+def printable(value):
+    if isinstance(value, list):
+        value = "|".join(value)
+    if isinstance(value, str):
+        if not value or re.search(r'[,"\n\r]|^\s|\s$', value):
+            return json.dumps(value, ensure_ascii=False)
+        return value
+    return str(value)
+
+
+def show_toon(rows, totals, grouping):
+    if grouping == "session":
+        name = "sessions"
+        columns = ("session", "project", "first_turn_ctx", *METRICS, "models", "subagents")
+    elif grouping == "model":
+        name = "models"
+        columns = ("model", "sessions", "subagents", *METRICS)
+    else:
+        name = "agents"
+        columns = ("session", "project", "agent", "first_turn_ctx", *METRICS, "models")
+    print("{}[{}]{{{}}}:".format(name, len(rows), ",".join(columns)))
+    for row in rows:
+        print("  " + ",".join(printable(row[field]) for field in columns))
+    print("totals{{{}}}: {}".format(",".join(totals), ",".join(str(v) for v in totals.values())))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default=argparse.SUPPRESS)
+    parser.add_argument("--since", type=parse_date)
+    parser.add_argument("--project", metavar="SUBSTR")
+    parser.add_argument("--session", metavar="ID-PREFIX")
+    parser.add_argument("--by", choices=("session", "model", "agent"), default="session")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+
+    if hasattr(args, "root"):
+        root = Path(args.root).expanduser().resolve()
+    else:
+        # Check if HOME is unset or empty
+        home_env = os.environ.get("HOME", "")
+        if not home_env:
+            parser.error("HOME not set and no --root")
+        try:
+            root = Path.home().resolve() / ".claude" / "projects"
+        except RuntimeError:
+            parser.error("HOME not set and no --root")
+
+    home = Path.home().resolve()
+    prohibited = (home / ".ssh", home / ".secrets", home / ".claude" / "hooks")
+    if any(root == path or path in root.parents for path in prohibited):
+        parser.error("--root points to a prohibited directory")
+    if not root.is_dir():
+        parser.error("--root must be an existing directory")
+
+    sessions = {}
+    models = {}
+    agents = {}
+    skipped_lines = 0
+
+    def ingest(project, session_id, path, agent):
+        nonlocal skipped_lines
+        key = (project, session_id)
+        session = sessions.setdefault(key, {
+            "project": project, "session": session_id, "first_turn_ctx": 0,
+            "models": set(), "agents": set(), **empty_counts(),
+        })
+        agent_name = agent if agent is not None else "main"
+        agent_key = (project, session_id, agent_name)
+
+        def accept(model, values):
+            accumulate(session, values)
+            session["models"].add(model)
+            if agent is not None:
+                session["agents"].add(agent)
+            by_model = models.setdefault(model, {
+                "model": model, "sessions": set(), "agents": set(), **empty_counts(),
+            })
+            accumulate(by_model, values)
+            by_model["sessions"].add(key)
+            if agent is not None:
+                by_model["agents"].add(agent_key)
+            by_agent = agents.setdefault(agent_key, {
+                "project": project, "session": session_id, "agent": agent_name,
+                "first_turn_ctx": 0, "models": set(), **empty_counts(),
+            })
+            accumulate(by_agent, values)
+            by_agent["models"].add(model)
+
+        context, skipped = read_transcript(path, args.since, accept)
+        skipped_lines += skipped
+        if agent is None:
+            session["first_turn_ctx"] = context
+            if agent_key in agents:
+                agents[agent_key]["first_turn_ctx"] = context
+
+    for project_dir in sorted(root.iterdir()):
+        if project_dir.is_symlink() or not project_dir.is_dir():
+            continue
+        project = project_dir.name
+        if args.project and args.project not in project:
+            continue
+        for path in sorted(project_dir.glob("*.jsonl")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            session_id = path.stem
+            if args.session and not session_id.startswith(args.session):
+                continue
+            ingest(project, session_id, path, None)
+        for session_dir in sorted(project_dir.iterdir()):
+            if session_dir.is_symlink() or not session_dir.is_dir():
+                continue
+            session_id = session_dir.name
+            if args.session and not session_id.startswith(args.session):
+                continue
+            subagents = session_dir / "subagents"
+            if subagents.is_symlink() or not subagents.is_dir():
+                continue
+            for path in sorted(subagents.glob("agent-*.jsonl")):
+                if path.is_symlink() or not path.is_file() or not path.stem[6:]:
+                    continue
+                ingest(project, session_id, path, path.stem[6:])
+
+    session_rows = []
+    for key in sorted(sessions):
+        session = sessions[key]
+        if not session["models"]:
+            continue
+        session_rows.append({
+            "session": session["session"], "project": session["project"],
+            "first_turn_ctx": session["first_turn_ctx"],
+            **{field: session[field] for field in METRICS},
+            "models": sorted(session["models"]), "subagents": len(session["agents"]),
+        })
+    totals = {
+        "sessions": len(session_rows),
+        "subagents": sum(row["subagents"] for row in session_rows),
+        "first_turn_ctx": sum(row["first_turn_ctx"] for row in session_rows),
+        **{field: sum(row[field] for row in session_rows) for field in METRICS},
+    }
+    if args.by == "session":
+        rows = session_rows
+    elif args.by == "model":
+        rows = [{
+            "model": entry["model"], "sessions": len(entry["sessions"]),
+            "subagents": len(entry["agents"]),
+            **{field: entry[field] for field in METRICS},
+        } for _, entry in sorted(models.items())]
+    else:
+        rows = [{
+            "project": entry["project"], "session": entry["session"],
+            "agent": entry["agent"], "first_turn_ctx": entry["first_turn_ctx"],
+            **{field: entry[field] for field in METRICS},
+            "models": sorted(entry["models"]),
+        } for _, entry in sorted(agents.items(), key=lambda pair: (
+            pair[0][0], pair[0][1], pair[0][2] != "main", pair[0][2]))]
+    if args.json:
+        print(json.dumps({"rows": rows, "totals": totals, "skipped_lines": skipped_lines},
+                         ensure_ascii=False))
+    else:
+        show_toon(rows, totals, args.by)
+
+
+if __name__ == "__main__":
+    main()

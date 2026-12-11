@@ -1,0 +1,90 @@
+#!/bin/bash
+# code-lane: coding-agent failover (owner rule 2026-11-10): codex -> agy Claude Sonnet 5.5 (medium); -m MODEL skips codex and tries that agy model first.
+# usage: code-lane -C <workdir> -o <final-answer-file> [-r] [-m MODEL] (--file <prompt-file> | "<prompt>")
+#   -r = read-only (codex -s read-only; agy --mode plan + no-edit instruction). Default: workspace-write / accept-edits.
+# Exit 0 = some engine finished; stdout tail + "ENGINE=<name>" line appended to the -o file. Exit 9 = all engines quota-blocked/failed.
+# Health: CODE_LANE_HEALTH tracks engine cooldowns in JSON using CODE_LANE_COOLDOWN (default 3600s).
+set -u
+# shellcheck source=/dev/null
+. "$(dirname "$0")/_deadline.sh"
+LANE_DEADLINE="${CODE_LANE_TIMEOUT:-1800}"
+DIR=""; OUT=""; RO=0; PROMPT=""; MODEL_FIRST=""
+while [ $# -gt 0 ]; do case "$1" in
+  -C) DIR=$2; shift 2;; -o) OUT=$2; shift 2;; -r) RO=1; shift;; -m) MODEL_FIRST=$2; shift 2;; --file) PROMPT=$(cat "$2"); shift 2;; *) PROMPT=$1; shift;; esac; done
+[ -n "$DIR" ] && [ -n "$OUT" ] && [ -n "$PROMPT" ] || { echo "usage: code-lane -C dir -o out [-r] [-m MODEL] (--file f | prompt)" >&2; exit 2; }
+SAFETY_PREFIX="RULES: never run npm/yarn/pnpm install or change package.json/package-lock.json (node_modules may be a shared symlink); never edit .integration/logs; stay inside the given directory; do not commit; do ALL the work yourself synchronously in this session: never dispatch to verify-wave or other agents, and never return before the work and its tests are finished. Do the task yourself in this directory and reply in text. Do not dispatch, fan out, or call MCP/browser tools; this overrides any plan-mode fan-out rule.
+"
+PROMPT="$SAFETY_PREFIX$PROMPT"
+LOG="$OUT.lane.log"; : > "$LOG"
+LIMIT_RE='usage limit|rate.?limit|quota|exhausted|weekly limit|hit your .*limit|resource.?exhausted|\b429\b'
+HEALTH_FILE="${CODE_LANE_HEALTH:-$HOME/.claude/run/status/engine-health.json}"
+export HEALTH_FILE
+note(){ echo "$(date +%T) $*" >> "$LOG"; }
+limited(){ grep -qiE "$LIMIT_RE" "$1" 2>/dev/null; }
+limited_head(){ head -c 600 "$1" 2>/dev/null | grep -qiE "$LIMIT_RE"; }
+limited_tail(){ tail -c 800 "$1" 2>/dev/null | grep -qiE "$LIMIT_RE"; }
+cooling(){ python3 -I -c 'import sys,json,os,time; p=os.environ.get("HEALTH_FILE"); e=sys.argv[1]
+try:
+  with open(p) as f: d=json.load(f)
+except: d={}
+sys.exit(0 if int(time.time())<d.get(e,0) else 1)' "$1"; }
+set_cooldown(){ python3 -I -c 'import sys,json,os,time,fcntl; p=os.environ.get("HEALTH_FILE"); e=sys.argv[1]
+dirn=os.path.dirname(p)
+if dirn: os.makedirs(dirn,exist_ok=True)
+lf=open(p+".lock","w")
+fcntl.flock(lf,fcntl.LOCK_EX)
+try:
+  with open(p) as f: d=json.load(f)
+except: d={}
+d[e]=int(time.time())+int(os.environ.get("CODE_LANE_COOLDOWN",3600))
+tmp=p+".tmp."+str(os.getpid())
+with open(tmp,"w") as f: json.dump(d,f)
+try:
+  os.replace(tmp,p)
+except OSError:
+  try:
+    os.unlink(tmp)
+  except: pass
+  pass' "$1"; }
+
+# 1) Codex
+if [ -z "$MODEL_FIRST" ]; then
+if cooling codex; then note "skip codex cooling"
+else
+  note "try codex"
+  SB=workspace-write; [ $RO = 1 ] && SB=read-only
+  with_deadline "$LANE_DEADLINE" codex exec -s $SB -C "$DIR" -o "$OUT" "## execution: local
+$PROMPT" < /dev/null > "$LOG.codex" 2>&1; rc=$?
+  if [ $rc = 0 ] && [ -s "$OUT" ] && ! grep -qiE "ERROR: .*usage limit" "$LOG.codex"; then echo "ENGINE=codex" >> "$OUT"; note "codex ok"; exit 0; fi
+  [ $rc != 0 ] && limited_tail "$LOG.codex" && set_cooldown codex
+  note "codex failed rc=$rc limited=$(limited "$LOG.codex" && echo yes || echo no)"
+fi
+fi
+
+# 2) agy: optional -m MODEL first, then Claude Sonnet 5.5 medium (no duplicates)
+MODE=accept-edits; P2=$PROMPT
+[ $RO = 1 ] && { MODE=plan; P2="READ-ONLY: do not modify any file.
+$PROMPT"; }
+AGY_MODELS=()
+[ -n "$MODEL_FIRST" ] && AGY_MODELS+=("$MODEL_FIRST")
+for M in claude-sonnet-5-5-medium; do
+  [ "$M" = "$MODEL_FIRST" ] || AGY_MODELS+=("$M")
+done
+for M in "${AGY_MODELS[@]}"; do
+  cooling "agy:$M" && { note "skip agy:$M cooling"; continue; }
+  note "try agy $M"
+  ( cd "$DIR" && with_deadline "$LANE_DEADLINE" agy --model "$M" --mode $MODE --add-dir "$DIR" --print "$P2" ) < /dev/null > "$LOG.$M" 2>&1; rc=$?
+  if [ $rc = 0 ] && [ -s "$LOG.$M" ] && ! head -c 600 "$LOG.$M" | grep -qiE "$LIMIT_RE"; then
+    cp "$LOG.$M" "$OUT"; echo "ENGINE=agy:$M" >> "$OUT"; note "agy $M ok"; exit 0; fi
+  [ $rc != 0 ] && limited_head "$LOG.$M" && set_cooldown "agy:$M"
+  note "agy $M failed rc=$rc bytes=$(wc -c < "$LOG.$M") limited=$(limited "$LOG.$M" && echo yes || echo no)"
+done
+# 4) Claude Sonnet 5.5 headless edit worker (owner routing default; uses Claude quota)
+[ "${CODE_LANE_ALLOW_CLAUDE:-0}" = 1 ] || { note "claude tier disabled (save Claude quota)"; note "all engines failed"; exit 9; }
+note "try claude sonnet worker"
+CL_MODE=acceptEdits; CL_TOOLS="Read,Edit,Write,Grep,Glob,Bash(npx vitest:*),Bash(npx tsc:*),Bash(npx eslint:*),Bash(git diff:*),Bash(git status:*)"
+[ $RO = 1 ] && { CL_MODE=plan; CL_TOOLS="Read,Grep,Glob,Bash(git diff:*),Bash(git status:*)"; }
+( cd "$DIR" && printf '%s' "$P2" | claude -p --setting-sources project --model claude-sonnet-5-5 --effort medium --permission-mode $CL_MODE --allowedTools "$CL_TOOLS" ) < /dev/null > "$LOG.claude" 2>&1; rc=$?
+if [ $rc = 0 ] && [ -s "$LOG.claude" ] && ! head -c 600 "$LOG.claude" | grep -qiE "$LIMIT_RE"; then cp "$LOG.claude" "$OUT"; echo "ENGINE=claude-sonnet-worker" >> "$OUT"; note "claude ok"; exit 0; fi
+note "claude failed rc=$rc"
+note "all engines failed"; exit 9

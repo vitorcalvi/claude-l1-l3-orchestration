@@ -1,7 +1,7 @@
 # claude-l1-l3-orchestration
 
 A Claude Code setup where the main session (L1, Opus) only plans, dispatches and
-reviews, and a remote worker fleet (L3, ZeroClaw) does the building in parallel
+reviews, and a remote worker fleet (L3) does the building in parallel
 lanes. The goal is fewer L1 tokens with no loss in success rate.
 
 ## What's here
@@ -25,7 +25,7 @@ lanes. The goal is fewer L1 tokens with no loss in success rate.
 These files come from a working setup, so they assume a worker host. Every
 personal value is replaced with a placeholder:
 
-- `zeroclaw-host` / `worker@zeroclaw-host`: your worker machine and ssh user
+- `worker-host` / `worker@worker-host`: your worker machine and ssh user
 - `192.0.2.10`: any LAN address (LiteLLM gateway on port 4000, for example)
 - `$HOME`: your home directory
 
@@ -38,7 +38,7 @@ for a week, and only then switch to `enforce`.
 
 ```
 PRIV_HOST=<your host> PRIV_USER=<ssh user> PRIV_HOME_USER=<mac user> \
-  PRIV_MAP='<ssh-alias>=zeroclaw-host <container>=zeroclaw-worker' scripts/export.sh
+  PRIV_MAP='<ssh-alias>=worker-host <container>=worker-container' scripts/export.sh
 SCAN_EXTRA='<your name>|<your email user>' scripts/scan.sh
 ```
 
@@ -47,3 +47,9 @@ SCAN_EXTRA='<your name>|<your email user>' scripts/scan.sh
 ## License
 
 MIT
+
+## v3.2 lab tools (branch `feature/might-v3.2-public`)
+
+Added `bin/par` (run independent shell commands concurrently in one call; same-turn tool calls otherwise run serially), `bin/lab-ask` / `lab-fan` / `lab-route` (fan briefs out to ChatGPT browser tabs over a BrowserMCP bridge, capacity-weighted, with retry-on-"not sent"), `bin/chatgpt-ask` and `bin/chatgpt-patch` (+ `-edits`) built on them, `bin/code-lane`, and `tools/lab-fanout/providers.toon` (tab hints blanked).
+
+Requirements and caveats: a BrowserMCP launcher on `PATH` (see `lab-ask`), a logged-in Chrome ChatGPT session, and a turn-matcher module at `~/.claude/tools/chatgpt-turn-state/turn_state.py` (not included; `lab-ask` loads it). Routing docs and the parallelism check scripts are intentionally not exported.

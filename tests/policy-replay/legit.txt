@@ -1,0 +1,21 @@
+[probe] ps aux
+[probe] pgrep -fl node
+[probe] uptime
+[probe] df -h
+[probe] du -sh DIR
+[probe] sw_vers
+[probe] which git
+[probe] stat FILE
+[probe] file FILE
+[probe] date
+[probe] wc -l FILE
+[probe] ls -la
+[probe] head -n 5 FILE
+[probe] pwd
+[probe] uname -a
+[test] npx vitest run
+[test] npx tsc --noEmit
+[test] npm test
+[test] pytest -q
+[test] python3 -m pytest
+[test] bash tests/x.sh

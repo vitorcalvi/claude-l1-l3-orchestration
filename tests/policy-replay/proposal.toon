@@ -1,0 +1,13 @@
+bash_read_any[12]{argv0,note}:
+  ps,list processes
+  pgrep,find process ids
+  uptime,show system uptime
+  df,show disk availability
+  du,measure disk usage
+  sw_vers,read macos version
+  which,locate a command
+  stat,read file metadata
+  file,identify file type
+  date,show current date
+  pwd,show working directory
+  uname,show system information

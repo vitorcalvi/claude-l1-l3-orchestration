@@ -1,0 +1,12 @@
+# LiteLLM router check 2026-11-16 (prepare-only; nothing applied)
+measured:
+  container: vllm-gateway-litellm-sqtzol-litellm-1 running since 2026-11-13T07:31Z
+  probe: 10 streamed requests model=fast(pool-coding) max_tokens=300 -> 9 ok, 1 empty (likely reasoning ate budget); latency 0.8-4.7s
+  probe_note: max_tokens=8 gives 10/10 empty because the reasoning model spends the budget on reasoning_content; not a gateway fault
+  router_settings: num_retries=0, allowed_fails_policy all 0 (cooldown on first failure), cooldown_time=60, enable_weighted_failover=true, fallbacks pool-coding-high->pool-coding, max_fallbacks=2, timeout=900
+  config_yaml_deployments: pool-coding + pool-coding-high both openai/nemotron-ultra-free order 3 (other deployments may live in the DB)
+verdict: healthy (<2/10 failures); the 11-06 flake is not reproducing; research proposal allowed_fails=1/cooldown=300 would LOOSEN current settings -> dropped
+proposal_if_flake_returns:
+  change: router_settings.num_retries 0 -> 1 (retry on another deployment before first token)
+  how: Dokploy compose inline configs entry (NOT on-disk edit); backup compose first; force-recreate litellm only (memory: ops-lessons, litellm-auth-disabled); smoke :4000 and :4010
+  gate: owner go (shared prod gateway)

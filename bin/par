@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# par: run independent shell commands concurrently inside ONE Bash call.
+# Why: Claude Code runs same-turn Bash tool calls one after another (measured 2026-12-10: 4x 1.5s calls = 6s).
+# Usage: par [-j N] [-n LINES] CMD...        each CMD is one shell command string
+#        par [-j N] [-n LINES] < cmds.txt    one command per line (blank lines and #comments skipped)
+# Output: "== [i] rc=R Ts: CMD" then the command's output (last LINES lines, default 40), in argument order.
+# Exit: 0 if every command exited 0, else 1. -j caps concurrency (default: all at once).
+set -u
+J=0; N=40
+while getopts "j:n:h" o; do case $o in j) J=$OPTARG;; n) N=$OPTARG;; *) sed -n '2,8p' "$0"; exit 2;; esac; done
+shift $((OPTIND-1))
+case "$J" in *[!0-9]*) echo "par: -j needs a non-negative integer, got: $J" >&2; exit 2;; esac
+case "$N" in ""|*[!0-9]*) echo "par: -n needs a non-negative integer, got: $N" >&2; exit 2;; esac
+CMDS=()
+if [ $# -gt 0 ]; then CMDS=("$@"); else
+  while IFS= read -r l; do case "$l" in ''|'#'*) ;; *) CMDS+=("$l");; esac; done
+fi
+[ ${#CMDS[@]} -gt 0 ] || { echo "par: no commands" >&2; exit 2; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/par.XXXXXX"); killtree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do killtree "$c"; done; kill "$1" 2>/dev/null; }
+cleanup() { local p; for p in "${PIDS[@]:-}"; do [ -n "$p" ] && killtree "$p"; done; rm -rf "$T"; }
+PIDS=(); trap cleanup EXIT; trap 'exit 143' INT TERM
+run() { # idx cmd
+  local s e; s=$(date +%s); bash -c "$2" > "$T/$1.out" 2>&1; echo $? > "$T/$1.rc"; e=$(date +%s); echo $((e-s)) > "$T/$1.t"
+}
+# portable cap (macOS bash 3.2 has no `wait -n`): when full, wait for the oldest started job
+i=0; nxt=0
+for c in "${CMDS[@]}"; do
+  if [ "$J" -gt 0 ] && [ $((i-nxt)) -ge "$J" ]; then wait "${PIDS[$nxt]}"; nxt=$((nxt+1)); fi
+  run $i "$c" & PIDS[$i]=$!; i=$((i+1))
+done
+wait
+fail=0; i=0
+for c in "${CMDS[@]}"; do
+  rc=$(cat "$T/$i.rc" 2>/dev/null || echo 1); [ "$rc" = 0 ] || fail=1
+  echo "== [$i] rc=$rc $(cat "$T/$i.t" 2>/dev/null || echo ?)s: $c"
+  tail -n "$N" "$T/$i.out" 2>/dev/null
+  i=$((i+1))
+done
+exit $fail

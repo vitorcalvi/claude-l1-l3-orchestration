@@ -322,7 +322,7 @@ cmd_init() {
 
   ssh "${SSH_HOST}" "mkdir -p ${REMOTE_REPO_DIR} && [ -d ${REMOTE_REPO_DIR}/${repo}.git ] || git init --bare ${REMOTE_REPO_DIR}/${repo}.git"
 
-  local remote_url="ssh://worker@zeroclaw-host/home/worker/agent-work/repos/${repo}.git"
+  local remote_url="ssh://worker@worker-host/home/worker/agent-work/repos/${repo}.git"
   local existing_url=""
   if git -C "$common_dir" remote get-url worker-remote >/dev/null 2>&1; then
     existing_url="$(git -C "$common_dir" remote get-url worker-remote)"
